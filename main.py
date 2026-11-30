@@ -2963,6 +2963,8 @@ def register_elimination(state: dict, pid: str) -> dict:
             today = PIECES[effect]["label"]
         effects.append({"owner": owner, "label": label, "key": key, "effect": effect, "polarity": polarity, "text": text, "notes": notes,
                         "prev": PIECES[prev_effect]["label"] if prev_effect else "—", "today": today,
+                        "via": PIECES[piece]["label"] if effect is not None and effect != piece else "",
+                        "effect_label": PIECES[effect]["label"] if effect is not None else f"{PIECES[piece]['label']} : rien à copier",
                         "invert": piece == "fou_caramel" or bool(status[owner]["pending_invert"])})
         if effect in ("tour_saumon", "reine_saumon"):
             auto_nominees.append(owner)
@@ -2979,21 +2981,78 @@ def register_elimination(state: dict, pid: str) -> dict:
     }
 
 
-def elimination_embed(data: dict) -> discord.Embed:
-    """Tableau simple : joueur (ordre alphabétique), effet précédent, effet d'aujourd'hui ; puis les gros effets à retenir."""
-    marks = {-1: "-", 0: "=", 1: "+"}
-    clean = lambda name: (re.sub(r"[^\w\s().'’\-]", "", name).strip() or name)
-    rows = []
-    for e in data["effects"]:
-        name = clean(e["label"])
-        rows.append((marks[e["polarity"]], name if len(name) <= 24 else name[:23] + "…", e["prev"], e["today"] + (" ⇄" if e["invert"] else "")))
-    if rows:
-        w1, w2 = max(len(r[1]) for r in rows + [("", "Joueur", "", "")]), max(len(r[2]) for r in rows + [("", "", "Avant", "")])
-        lines = [f"  {'Joueur':<{w1}}  {'Avant':<{w2}}  Aujourd'hui"]
-        lines += [f"{m} {n:<{w1}}  {pv:<{w2}}  {t}" for m, n, pv, t in rows]
-        description = "```\n" + "\n".join(lines) + "\n```"
-    else:
-        description = "*Aucun effet : listes non importées, ou personne ne l'avait dans sa liste.*"
+ELIM_COLORS = {1: (87, 242, 135), -1: (237, 66, 69), 0: (148, 155, 164)}
+
+
+def elim_clean_name(label: str) -> str:
+    """Nom sans émojis (ils s'affichent mal dans l'image)."""
+    return re.sub(r"[^\w\s().'’\-]", "", label).strip() or label
+
+
+def render_elimination_image(data: dict) -> Optional[bytes]:
+    """Les effets déclenchés en une image propre : une ligne par joueur (bande verte / rouge / grise), avant → aujourd'hui."""
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None
+    effects = data["effects"]
+    if not effects:
+        return None
+    f_title, f_sub, f_head = _load_font(36, True), _load_font(22), _load_font(18, True)
+    f_name, f_prev, f_eff, f_via, f_tag = _load_font(26, True), _load_font(24), _load_font(26, True), _load_font(22), _load_font(18, True)
+    probe = ImageDraw.Draw(Image.new("RGB", (10, 10)))
+    tl = lambda text, font: probe.textlength(text, font=font)
+    pad, gap, row_h, top = 36, 44, 54, 150
+    names = [elim_clean_name(e["label"]) for e in effects]
+    w_name = max(tl(n, f_name) for n in names + ["JOUEUR"])
+    w_prev = max(tl(e["prev"], f_prev) for e in effects)
+    def today_width(e):
+        w = tl(e["effect_label"], f_eff)
+        if e["via"]:
+            w += tl(e["via"], f_via) + tl("  →  ", f_via)
+        if e["invert"]:
+            w += 14 + tl("inversé", f_tag) + 20
+        return w
+    w_today = max(today_width(e) for e in effects)
+    x_prev = pad + 12 + w_name + gap
+    x_today = x_prev + w_prev + gap
+    width = int(max(x_today + w_today + pad, 900))
+    height = top + row_h * len(effects) + 28
+    img = Image.new("RGB", (width, height), (43, 45, 49))
+    d = ImageDraw.Draw(img)
+    d.rectangle([0, 0, width, 110], fill=(32, 34, 37))
+    d.text((pad, 20), f"{elim_clean_name(data['name'])} est éliminé(e)", font=f_title, fill=(255, 255, 255))
+    d.text((pad, 68), f"Tour {data['round']} · effets déclenchés", font=f_sub, fill=(181, 186, 193))
+    d.text((pad + 12, 122), "JOUEUR", font=f_head, fill=(128, 132, 142))
+    d.text((x_prev, 122), "AVANT", font=f_head, fill=(128, 132, 142))
+    d.text((x_today, 122), "AUJOURD'HUI", font=f_head, fill=(128, 132, 142))
+    for i, (e, name) in enumerate(zip(effects, names)):
+        y = top + i * row_h
+        d.rectangle([0, y, width, y + row_h - 2], fill=(49, 51, 56) if i % 2 == 0 else (43, 45, 49))
+        d.rectangle([0, y, 9, y + row_h - 2], fill=ELIM_COLORS[e["polarity"]])
+        cy = y + (row_h - 2) // 2
+        d.text((pad + 12, cy), name, font=f_name, fill=(255, 255, 255), anchor="lm")
+        d.text((x_prev, cy), e["prev"], font=f_prev, fill=(148, 155, 164), anchor="lm")
+        x = x_today
+        if e["via"]:
+            d.text((x, cy), e["via"], font=f_via, fill=(148, 155, 164), anchor="lm")
+            x += tl(e["via"], f_via)
+            d.text((x, cy), "  →  ", font=f_via, fill=(148, 155, 164), anchor="lm")
+            x += tl("  →  ", f_via)
+        d.text((x, cy), e["effect_label"], font=f_eff, fill=ELIM_COLORS[e["polarity"]] if e["polarity"] else (220, 222, 225), anchor="lm")
+        x += tl(e["effect_label"], f_eff)
+        if e["invert"]:
+            x += 14
+            tw = tl("inversé", f_tag)
+            d.rounded_rectangle([x, cy - 14, x + tw + 20, cy + 14], radius=14, fill=(250, 166, 26))
+            d.text((x + 10, cy), "inversé", font=f_tag, fill=(30, 30, 30), anchor="lm")
+    out = io.BytesIO()
+    img.save(out, format="PNG", optimize=True)
+    return out.getvalue()
+
+
+def elimination_embed(data: dict, has_image: bool = False) -> discord.Embed:
+    """Message des effets : l'image (ou, sans Pillow, une liste simple par couleur) + les gros effets à retenir."""
     recap = [f"🎯 **Nominés** : {', '.join(data['nominees']) or 'personne'}"]
     if data["nominators"]:
         recap.append(f"✍️ **Doivent nominer** : {', '.join(data['nominators'])}")
@@ -3001,10 +3060,27 @@ def elimination_embed(data: dict) -> discord.Embed:
         recap.append(f"👑 **Roi Saumon** : {', '.join(data['roi_saumon'])}")
     if data["roi_caramel"]:
         recap.append(f"🛡️ **Roi Caramel** : {', '.join(data['roi_caramel'])}")
-    description += "\n**📌 À retenir**\n" + "\n".join(recap)
+    description = "\n".join(recap)
+    if not data["effects"]:
+        description = "*Aucun effet : listes non importées, ou personne ne l'avait dans sa liste.*\n\n" + description
+    elif not has_image:   # sans Pillow : liste simple, groupée par couleur
+        marks = {1: "🟢", 0: "⚪", -1: "🔴"}
+        lines = [f"{marks[e['polarity']]} **{elim_clean_name(e['label'])}** · {e['prev']} → **{e['today'].split(' → ')[-1] if e['via'] else e['effect_label']}**"
+                 + (f" *(via {e['via']})*" if e["via"] else "") + (" ⇄" if e["invert"] else "") for e in data["effects"]]
+        description = "\n".join(lines) + "\n\n" + description
     embed = discord.Embed(title=f"❌ {data['name']} est éliminé(e) — tour {data['round']}", description=description[:4000], color=0xE74C3C)
-    embed.set_footer(text="+ positif · - négatif · = neutre · ⇄ prochain effet inversé · Erreur ? /lc_annuler_derniere_elimination")
+    embed.set_footer(text="Vert = positif · rouge = négatif · gris = neutre · « inversé » = prochain effet inversé • Erreur ? /lc_annuler_derniere_elimination")
+    if has_image:
+        embed.set_image(url="attachment://effets.png")
     return embed
+
+
+async def send_elimination(channel, data: dict) -> None:
+    image = await asyncio.to_thread(render_elimination_image, data)
+    kwargs = {"embed": elimination_embed(data, image is not None), "allowed_mentions": discord.AllowedMentions.none()}
+    if image:
+        kwargs["file"] = discord.File(io.BytesIO(image), filename="effets.png")
+    await channel.send(**kwargs)
 
 
 @bot.tree.command(name="lc_eliminer", description="[Staff] Enregistre l'élimination d'un joueur et affiche les effets déclenchés")
@@ -3027,7 +3103,7 @@ async def lc_eliminer(interaction: discord.Interaction, joueur: discord.Member):
 
     data = register_elimination(state, pid)
     save_lc_state(state)
-    await interaction.channel.send(embed=elimination_embed(data), allowed_mentions=discord.AllowedMentions.none())
+    await send_elimination(interaction.channel, data)
     schedule_alliance_refresh(interaction.guild, delay=30)
     await interaction.followup.send("✅ Élimination enregistrée, effets affichés dans ce salon (annulable : /lc_annuler_derniere_elimination).", ephemeral=True)
 
