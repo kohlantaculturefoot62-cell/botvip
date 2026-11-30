@@ -4012,10 +4012,13 @@ def mentioned_players(r: dict, padded: str, alias_map: dict[str, set[str]]) -> s
 def alliance_row_scores(rows: list[dict], members: set[str], internal_channels: set[int], alive: set[str],
                         alias_map: dict[str, set[str]], transcripts: dict[int, str]) -> tuple[list[float], list[float], dict]:
     """(notes « les membres parlent les uns des autres hors alliance », notes « les autres joueurs parlent de l'alliance », compteurs).
-    Un joueur extérieur compte quand il cite au moins 2 membres dans le même message, ou 1 membre avec un mot comme « alliance » / « groupe »."""
+    Un joueur extérieur « identifie » l'alliance quand il cite d'un coup la plupart de ses membres (au moins 3, ou 60 % du groupe),
+    ou 2 membres avec un mot comme « alliance » / « groupe » : poids 1. Un seul membre + « alliance » : poids 0,5.
+    Deux membres cités sans rien d'autre (duo, vote, simple conversation) : poids 0,25 seulement, car ce n'est pas parler de l'alliance."""
     cross, outside = [], []
-    out_authors: set[str] = set()
+    out_weights: dict[str, float] = {}
     out_msgs = cross_msgs = 0
+    strong_at = max(3, math.ceil(0.6 * len(members)))
     for r in rows:
         c = o = 0.0
         if r["ch_id"] not in internal_channels:
@@ -4026,20 +4029,26 @@ def alliance_row_scores(rows: list[dict], members: set[str], internal_channels: 
                     c = 3.0 if len(found) >= 2 else 2.0
                     cross_msgs += 1
                 elif r["author_id"] in alive:
-                    if len(found) >= 2:
-                        o = 3.5
-                    elif any(f" {w} " in padded for w in ALLIANCE_GROUP_WORDS):
-                        o = 2.5
-                    if o:
-                        out_msgs += 1
-                        out_authors.add(r["author_id"])
+                    word = any(f" {w} " in padded for w in ALLIANCE_GROUP_WORDS)
+                    if len(found) >= strong_at or (len(found) >= 2 and word):
+                        o, weight = 3.5, 1.0
+                    elif word:
+                        o, weight = 2.5, 0.5
+                    elif len(found) >= 2:
+                        o, weight = 1.0, 0.25
+                    else:
+                        weight = 0.0
+                    if weight:
+                        out_weights[r["author_id"]] = out_weights.get(r["author_id"], 0.0) + weight
+                        if weight >= 0.5:
+                            out_msgs += 1
         cross.append(c)
         outside.append(o)
-    return cross, outside, {"out_msgs": out_msgs, "out_authors": out_authors, "cross_msgs": cross_msgs}
+    return cross, outside, {"out_msgs": out_msgs, "out_weights": out_weights, "cross_msgs": cross_msgs}
 
 
 def alliance_indicators(internal_rows: list[dict], members: set[str], days: int, outsiders_total: int,
-                        out_msgs: int, out_authors: int, cross_msgs: int, now: Optional[datetime] = None) -> dict:
+                        out_msgs: int, out_weights: dict[str, float], cross_msgs: int, now: Optional[datetime] = None) -> dict:
     """Indicateurs chiffrés (0-100) : solidité = membres actifs, équilibre de la parole, rythme, fraîcheur ;
     discrétion = 100 − perception par les autres (plus c'est haut, moins les joueurs extérieurs perçoivent l'alliance)."""
     now = now or datetime.now(timezone.utc)
@@ -4056,13 +4065,17 @@ def alliance_indicators(internal_rows: list[dict], members: set[str], days: int,
     recency = 0.0 if hours_since is None else (1.0 if hours_since <= 24 else max(0.0, 1 - (hours_since - 24) / 96))
     intensity = min(1.0, (total / max(days, 1)) / (5 * n)) if n else 0.0
     solidity = 100 * (0.30 * (active / n if n else 0) + 0.25 * balance + 0.25 * intensity + 0.20 * recency)
-    share = out_authors / outsiders_total if outsiders_total else 0.0
-    volume = min(1.0, out_msgs / (3 * n)) if n else 0.0
-    discretion = 100 - 100 * (0.6 * min(1.0, share * 2) + 0.4 * volume)
+    # Perception : chaque joueur extérieur est « au courant » entre 0 et 1 (un message qui nomme le groupe = 1 ; une simple paire = 0,25).
+    # La part moyenne de joueurs au courant compte pour 70 %, le volume de messages pour 30 %. Peu de joueurs au courant = discrétion haute.
+    aware = {p: min(1.0, w) for p, w in out_weights.items()}
+    share = sum(aware.values()) / outsiders_total if outsiders_total else 0.0
+    volume = min(1.0, sum(out_weights.values()) / (4 * n)) if n else 0.0
+    discretion = 100 - 100 * (0.7 * min(1.0, share) + 0.3 * volume)
     return {
         "solidity": solidity, "discretion": discretion, "messages": total, "active": active, "members": n,
         "balance": balance, "days_active": len({r["created"].astimezone(PARIS_TZ).date() for r in mine}), "days": days,
-        "last": last, "counts": dict(counts), "out_msgs": out_msgs, "out_authors": out_authors, "outsiders_total": outsiders_total,
+        "last": last, "counts": dict(counts), "out_msgs": out_msgs, "out_authors": sum(1 for w in out_weights.values() if w >= 0.5),
+        "perception_share": share, "outsiders_total": outsiders_total,
         "cross_msgs": cross_msgs,
     }
 
@@ -4118,7 +4131,7 @@ async def analyze_alliance(guild: discord.Guild, member_ids: list[str], channel_
     alias_map = {p: relation_aliases(guild, state, p) for p in members}
     cross, outside, cs = alliance_row_scores(rows, members, internal_channels, alive, alias_map, voice_transcript_cache)
     outsiders_total = len(alive - members)
-    ind = alliance_indicators([rows[i] for i in internal_idx], members, days, outsiders_total, cs["out_msgs"], len(cs["out_authors"]), cs["cross_msgs"])
+    ind = alliance_indicators([rows[i] for i in internal_idx], members, days, outsiders_total, cs["out_msgs"], cs["out_weights"], cs["cross_msgs"])
 
     kept, used, truncated = [], 0, False
     for i in reversed(internal_idx):   # on garde le plus récent si la conversation dépasse le budget
@@ -4169,7 +4182,7 @@ INDICATEURS CHIFFRÉS SUR {days} JOUR(S) (calculés par le bot, fiables ; ne les
 - {ind['messages']} messages des membres dans les salons de l'alliance, répartis sur {ind['days_active']} jour(s) sur {days} ; {ind['active']} membre(s) sur {ind['members']} ont écrit au moins 3 messages.
 - Part de parole : {share_txt}.
 - {ind['cross_msgs']} message(s) où un membre parle d'un autre membre en dehors du salon de l'alliance.
-- {ind['out_msgs']} message(s) où des joueurs extérieurs citent plusieurs membres ensemble (ou parlent d'« alliance »/« groupe »), écrits par {ind['out_authors']} joueur(s) différent(s) sur {outsiders_total}.
+- PERCEPTION PAR LES AUTRES : {ind['out_authors']} joueur(s) extérieur(s) sur {outsiders_total} ont clairement parlé de ce groupe (cité la plupart de ses membres d'un coup, ou parlé d'« alliance »/« groupe »), en {ind['out_msgs']} message(s). Les simples paires de noms (duos, votes) ne comptent presque pas.
 
 SECTION A — LA CONVERSATION DE L'ALLIANCE ({len(kept)} messages{', les plus récents seulement' if truncated else ''}). Du plus ancien au plus récent ; les heures sont à lire telles quelles.
 {sec_a}
@@ -4201,7 +4214,7 @@ Une courte analyse (3 à 5 phrases ou puces) : les autres joueurs savent-ils que
 
 BARÈMES
 - SOLIDITE : 0 = alliance de façade prête à exploser (méfiance, double jeu, silence) ; 50 = alliance utile mais fragile ou peu engagée ; 100 = confiance réelle, engagements tenus, tous investis, discours cohérents partout. Tiens compte des indicateurs chiffrés sans les recopier.
-- DISCRETION : mesure à quel point l'alliance est PASSÉE INAPERÇUE auprès des autres joueurs. 0 = tout le monde en parle et la voit comme un bloc identifié ; 50 = quelques joueurs la soupçonnent ou en parlent ; 100 = personne en dehors ne sait que ce groupe existe. Plus la note est HAUTE, moins l'alliance est perçue. Ce n'est ni une qualité ni un défaut en soi.
+- DISCRETION : mesure à quel point l'alliance est PASSÉE INAPERÇUE auprès des autres joueurs. 0 = presque tous les joueurs en parlent et la voient comme un bloc identifié ; 50 = environ la moitié des joueurs la soupçonnent ou en parlent ; 100 = personne en dehors ne sait que ce groupe existe. Fie-toi d'abord à la ligne « PERCEPTION PAR LES AUTRES » : si une petite minorité de joueurs en parle, la discrétion est haute (60 ou plus). La section C ne contient QUE des passages présélectionnés où l'alliance est évoquée : elle sur-représente forcément la perception, ne l'extrapole pas à tous les joueurs. Plus la note est HAUTE, moins l'alliance est perçue. Ce n'est ni une qualité ni un défaut en soi.
 
 RÈGLES
 - Décris l'alliance telle qu'elle est MAINTENANT. Appuie-toi d'abord sur les messages les plus récents (les dernières 24 h comptent le plus) ; si un extrait est plus ancien que la fin de la première moitié de la période, ne l'utilise que pour montrer une ÉVOLUTION (« avant… , depuis… ») et date-le toujours. Ne présente jamais un vieux message comme la situation actuelle.
@@ -4242,13 +4255,13 @@ def alliance_analysis_embeds(result: dict) -> list[discord.Embed]:
         f"• **{ind['messages']}** messages · actifs **{ind['active']}/{ind['members']}** membres · **{ind['days_active']}/{ind['days']}** jours · dernier message {last}",
         f"• Part de parole : {share}",
         f"• Membres qui parlent des autres membres hors alliance : **{ind['cross_msgs']}** message(s)",
-        f"• Joueurs extérieurs qui parlent de l'alliance : **{ind['out_authors']}/{ind['outsiders_total']}** ({ind['out_msgs']} message(s))",
+        f"• Joueurs extérieurs qui ont clairement parlé de l'alliance : **{ind['out_authors']}/{ind['outsiders_total']}** ({ind['out_msgs']} message(s))",
     ]
     ai_txt = lambda x: f"**{x}**" if x is not None else "indisponible"
     head.add_field(name="🧮 Statistiques vs analyse", value=(
         f"🔒 **Solidité** : 📈 statistiques **{stat_s}** (activité, équilibre de la parole, rythme, fraîcheur) · 🧠 analyse {ai_txt(ai_s)} "
         f"(confiance, cohérence, tensions lues dans les messages) → note affichée = 60 % analyse + 40 % statistiques\n"
-        f"👀 **Discrétion** : 📈 statistiques **{stat_d}** (peu de joueurs extérieurs en parlent = haut) · 🧠 analyse {ai_txt(ai_d)} "
+        f"👀 **Discrétion** : 📈 statistiques **{stat_d}** (part des autres joueurs qui parlent de l'alliance : **{ind['out_authors']}/{ind['outsiders_total']}** ; peu = discrétion haute) · 🧠 analyse {ai_txt(ai_d)} "
         f"(ce que les autres savent ou soupçonnent) → 50 % / 50 %")[:1024], inline=False)
     head.add_field(name="📊 Indicateurs", value="\n".join(lines)[:1024], inline=False)
     if links:
