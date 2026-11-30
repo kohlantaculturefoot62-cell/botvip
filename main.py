@@ -1,3 +1,4 @@
+import io
 import os
 import re
 import sys
@@ -2742,6 +2743,8 @@ async def on_ready():
     # Scan des duos en arrière-plan : le premier passage part tout de suite, puis toutes les DUO_REFRESH_MINUTES.
     if not duo_refresh_loop.is_running():
         duo_refresh_loop.start()
+    if not alliance_loop.is_running():
+        alliance_loop.start()
 
     # Résumé de mi-journée à 18h, histoires à 23h30, résumé de la soirée (18h-minuit) à 23h59 (heure de Paris).
     if not daily_publication_loop.is_running():
@@ -2883,46 +2886,95 @@ def channel_is_staff_only(guild: discord.Guild, channel: discord.abc.GuildChanne
     return True, ""
 
 
-def register_elimination(state: dict, pid: str) -> str:
-    """Enregistre l'élimination (tour +1, nominés recalculés) et renvoie le message des effets déclenchés.
+LC_SORT_NAMES = os.getenv("LC_SORT_NAMES", "ryoma=keith")   # « nom affiché=nom pour l'ordre alphabétique », séparés par des virgules
+SORT_NAME_OVERRIDES = {norm_name(k): v.strip() for k, v in (part.split("=", 1) for part in LC_SORT_NAMES.split(",") if "=" in part) if norm_name(k)}
+
+
+def player_label_and_key(state: dict, pid: str) -> tuple[str, str]:
+    """(nom affiché, clé de tri alphabétique). Un joueur connu sous un autre nom dans le jeu se classe d'après ce nom :
+    LC_SORT_NAMES (par défaut « ryoma=keith ») ou, à défaut, un alias enregistré avec /lc_alias."""
+    name = state["players"].get(pid, pid)
+    norm = norm_name(name)
+    game_name = None
+    for needle, target in SORT_NAME_OVERRIDES.items():
+        if needle in norm:
+            game_name = target.title()
+            break
+    if game_name is None:
+        aliases = sorted(norm_name(a) for a, owner in state.get("aliases", {}).items() if owner == pid and norm_name(a) and norm_name(a) != norm)
+        if aliases:
+            game_name = next((a.title() for a, owner in state.get("aliases", {}).items() if owner == pid and norm_name(a) == aliases[0]), aliases[0])
+    if game_name is None or norm_name(game_name) in norm:
+        return name, norm
+    return f"{name} ({game_name})", norm_name(game_name)
+
+
+def register_elimination(state: dict, pid: str) -> dict:
+    """Enregistre l'élimination (tour +1, nominés recalculés) et renvoie les effets déclenchés, classés par ordre alphabétique.
     Les Fous se souviennent des effets précédents : le Fou Saumon copie le dernier effet vécu par son propriétaire,
     le Fou Caramel inverse la couleur de son prochain effet (voir compute_player_status / apply_effect)."""
     state["eliminations"].append({"round": state["round"], "player": pid, "at": datetime.now(timezone.utc).isoformat()})
     state["round"] += 1
     state["nominees"] = []
 
-    names = state["players"]
     status = compute_player_status(state)
-    lines = []
-    auto_nominees, nominators = [], []
+    effects, auto_nominees = [], []
     for owner in alive_ids(state):
         history = status[owner]["history"]
         if not history or history[-1]["eliminated"] != pid:
             continue
         entry = history[-1]
-        line = f"• {names[owner]} : {describe_effect(entry['piece'], entry['effect'])}"
-        if len(history) >= 2 and entry["piece"] in ("fou_saumon", "fou_caramel"):
-            prev = history[-2]["effect"]
-            if prev:
-                line += f" *(effet précédent : {PIECES[prev]['label']})*"
-        if entry["piece"] == "fou_caramel":
-            line += " *(son prochain effet sera de couleur inversée)*"
-        elif status[owner]["pending_invert"] and entry["piece"] != "fou_caramel":
-            line += " *(Fou Caramel : son prochain effet sera inversé)*"
-        lines.append(line)
-        if entry["effect"] in ("tour_saumon", "reine_saumon"):
+        piece, effect = entry["piece"], entry["effect"]
+        label, key = player_label_and_key(state, owner)
+        notes = []
+        if effect is None:
+            text, polarity = f"{PIECES[piece]['label']} : rien à copier", 0
+        else:
+            polarity = (PIECES[effect]["score"] > 0) - (PIECES[effect]["score"] < 0)
+            via = f"{PIECES[piece]['label']} → " if effect != piece else ""
+            text = f"{via}**{PIECES[effect]['label']}** : {PIECES[effect]['effet']}"
+        if len(history) >= 2 and piece in ("fou_saumon", "fou_caramel") and history[-2]["effect"]:
+            notes.append(f"effet précédent : {PIECES[history[-2]['effect']]['label']}")
+        if piece == "fou_caramel":
+            notes.append("son prochain effet sera de couleur inversée")
+        elif status[owner]["pending_invert"]:
+            notes.append("Fou Caramel : son prochain effet sera inversé")
+        effects.append({"owner": owner, "label": label, "key": key, "effect": effect, "polarity": polarity, "text": text, "notes": notes})
+        if effect in ("tour_saumon", "reine_saumon"):
             auto_nominees.append(owner)
-        if entry["effect"] in ("tour_caramel", "reine_caramel"):
-            nominators.append(names[owner])
 
-    # Les joueurs nominés par leur effet le sont automatiquement ; les autres se rajoutent avec /lc_nominer.
-    state["nominees"] = auto_nominees
-    text = f"✅ **{names.get(pid, pid)}** éliminé(e). Tour {state['round']} :\n" + ("\n".join(lines) or "(aucun effet : listes non importées ou personne ne l'avait dans sa liste)")
-    text += f"\n\n**Nominés par effet :** {', '.join(names[p] for p in auto_nominees) or 'aucun'}"
-    if nominators:
-        text += f"\n**Doivent nominer quelqu'un (à ajouter avec /lc_nominer) :** {', '.join(nominators)}"
-    text += "\n*Rappel : le Roi Saumon (accusation) et l'immunité du Roi Caramel ne sont pas gérés automatiquement.*"
-    return text
+    effects.sort(key=lambda e: e["key"])
+    state["nominees"] = auto_nominees   # les joueurs nominés par leur effet le sont automatiquement ; les autres : /lc_nominer
+    by_key = lambda ids: [player_label_and_key(state, p)[0] for p in sorted(ids, key=lambda p: player_label_and_key(state, p)[1])]
+    return {
+        "name": player_label_and_key(state, pid)[0], "round": state["round"], "effects": effects,
+        "nominees": by_key(auto_nominees),
+        "nominators": by_key([e["owner"] for e in effects if e["effect"] in ("tour_caramel", "reine_caramel")]),
+        "roi_saumon": by_key([e["owner"] for e in effects if e["effect"] == "roi_saumon"]),
+        "roi_caramel": by_key([e["owner"] for e in effects if e["effect"] == "roi_caramel"]),
+    }
+
+
+def elimination_embed(data: dict) -> discord.Embed:
+    """Message lisible des effets : une ligne par joueur (ordre alphabétique), 🔴 négatif / 🟢 positif / ⚪ neutre."""
+    marks = {-1: "🔴", 0: "⚪", 1: "🟢"}
+    lines = []
+    for e in data["effects"]:
+        line = f"{marks[e['polarity']]} **{e['label']}** — {e['text']}"
+        if e["notes"]:
+            line += "\n　*" + " · ".join(e["notes"]) + "*"
+        lines.append(line)
+    description = "\n".join(lines) if lines else "*Aucun effet : listes non importées, ou personne ne l'avait dans sa liste.*"
+    embed = discord.Embed(title=f"❌ {data['name']} est éliminé(e) — tour {data['round']}", description=description[:4000], color=0xE74C3C)
+    embed.add_field(name="🎯 Nominés par effet", value=", ".join(data["nominees"]) or "personne", inline=False)
+    if data["nominators"]:
+        embed.add_field(name="✍️ Doivent nominer quelqu'un (/lc_nominer)", value=", ".join(data["nominators"]), inline=False)
+    if data["roi_saumon"]:
+        embed.add_field(name="👑 Roi Saumon (à surveiller à la main)", value=", ".join(data["roi_saumon"]) + " — éliminé(e) à la place de celui qui l'accuse en disant son nom", inline=False)
+    if data["roi_caramel"]:
+        embed.add_field(name="🛡️ Roi Caramel (immunité à gérer à la main)", value=", ".join(data["roi_caramel"]) + " — immunisé(e) pendant les 2 prochains tours", inline=False)
+    embed.set_footer(text="Erreur ? /lc_annuler_derniere_elimination")
+    return embed
 
 
 @bot.tree.command(name="lc_eliminer", description="[Staff] Enregistre l'élimination d'un joueur et affiche les effets déclenchés")
@@ -2943,10 +2995,10 @@ async def lc_eliminer(interaction: discord.Interaction, joueur: discord.Member):
         await interaction.followup.send(f"🚫 Lance cette commande dans un salon réservé aux orgas : {reason}. Rien n'a été enregistré.", ephemeral=True)
         return
 
-    text = register_elimination(state, pid)
+    data = register_elimination(state, pid)
     save_lc_state(state)
-    for chunk in split_text(text):
-        await interaction.channel.send(chunk, allowed_mentions=discord.AllowedMentions.none())
+    await interaction.channel.send(embed=elimination_embed(data), allowed_mentions=discord.AllowedMentions.none())
+    schedule_alliance_refresh(interaction.guild, delay=30)
     await interaction.followup.send("✅ Élimination enregistrée, effets affichés dans ce salon (annulable : /lc_annuler_derniere_elimination).", ephemeral=True)
 
 
@@ -3396,6 +3448,529 @@ async def question_cmd(interaction: discord.Interaction, question: app_commands.
         await interaction.followup.send("Je n'ai pas réussi à répondre, réessaie dans un instant.", ephemeral=True)
         return
     await interaction.followup.send(embed=question_embed(question.strip(), result), ephemeral=True)
+
+
+# ---------- Carte des alliances : sous-groupes de 3+, mise à jour automatique ----------
+
+ALLIANCE_CHANNEL_ID = int(os.getenv("ALLIANCE_CHANNEL_ID", "1576987723103739999"))   # salon où la carte est publiée (et mise à jour)
+ALLIANCE_DAYS = int(os.getenv("ALLIANCE_DAYS", "7"))                 # une alliance = un groupe de 3+ qui a discuté sur cette période
+ALLIANCE_MIN_MESSAGES = int(os.getenv("ALLIANCE_MIN_MESSAGES", "8"))
+ALLIANCE_STATE_FILE = Path("alliance_state.json")
+ALLIANCE_REFRESH_MINUTES = 30        # vérification périodique (lecture de quelques salons seulement, aucun appel IA)
+ALLIANCE_FORCE_HOURS = 6             # même sans changement, les compteurs de messages sont rafraîchis à cet intervalle
+ALLIANCE_MAX_GROUPS = 10             # groupes dessinés sur l'image (tous restent listés avec leur lien)
+ALLIANCE_LIST_LIMIT = 20             # groupes listés dans le message
+ALLIANCE_STYLE = [   # (couleur RGB, pastille pour le texte)
+    ((231, 76, 60), "🟥"), ((52, 152, 219), "🟦"), ((46, 204, 113), "🟩"), ((241, 196, 15), "🟨"),
+    ((155, 89, 182), "🟪"), ((230, 126, 34), "🟧"), ((160, 110, 70), "🟫"), ((236, 240, 241), "⬜"),
+    ((255, 105, 180), "🩷"), ((0, 206, 209), "🩵"),
+]
+alliance_lock = asyncio.Lock()
+alliance_pending: Optional[asyncio.Task] = None
+
+
+def load_alliance_state() -> dict:
+    try:
+        data = json.loads(ALLIANCE_STATE_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_alliance_state(data: dict) -> None:
+    try:
+        ALLIANCE_STATE_FILE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except OSError as e:
+        print(f"Impossible d'écrire {ALLIANCE_STATE_FILE} : {e}")
+
+
+def group_members_by_channel(guild: discord.Guild, state: dict) -> dict[int, tuple[discord.TextChannel, set[str]]]:
+    """{id du salon: (salon, candidats EN VIE qui le voient)} pour les salons de 3+ candidats. Un rôle de candidat n'a qu'un porteur."""
+    role_spectateurs = discord.utils.get(guild.roles, name=ROLE_SPECTATEURS_NAME)
+    role_orgas = guild.get_role(JUGES_SUPREMES_ID)
+    ignored = {guild.default_role.id}
+    ignored.update(r.id for r in (role_spectateurs, role_orgas) if r)
+    alive = set(alive_ids(state))
+    out = {}
+    for channel in guild.text_channels:
+        if channel.name.startswith(ARCHIVED_PREFIX) or channel.id in LC_EXCLUDED_CHANNEL_IDS or channel.category_id == ITW_CATEGORY_ID:
+            continue
+        if channel.category_id in (JOURNAL_GENERAL_CATEGORY_ID, JOURNAL_CONFESS_CATEGORY_ID):
+            continue
+        role_ids = channel_candidate_role_ids(channel, ignored)
+        if not 3 <= len(role_ids) <= MAX_GROUP_SIZE:
+            continue
+        members = set()
+        for rid in role_ids:
+            role = guild.get_role(rid)
+            for m in (role.members if role else []):
+                if str(m.id) in alive:
+                    members.add(str(m.id))
+        if len(members) >= 3:
+            out[channel.id] = (channel, members)
+    return out
+
+
+async def read_group_activity(channels: dict[int, tuple[discord.TextChannel, set[str]]], days: int) -> dict[int, dict]:
+    """{salon: {messages, speakers, last}} : on ne lit que les salons de groupe, sur `days` jours, et on ne compte que les membres."""
+    since = datetime.now(timezone.utc) - timedelta(days=days)
+    sem = asyncio.Semaphore(5)
+
+    async def read(ch_id: int, channel: discord.TextChannel, members: set[str]):
+        st = {"messages": 0, "speakers": Counter(), "last": None}
+        async with sem:
+            try:
+                async for m in channel.history(after=since, limit=1500):
+                    if m.author.bot or str(m.author.id) not in members:
+                        continue
+                    st["messages"] += 1
+                    st["speakers"][str(m.author.id)] += 1
+                    if st["last"] is None or m.created_at > st["last"]:
+                        st["last"] = m.created_at
+            except discord.HTTPException as e:
+                print(f"[alliances] lecture de #{channel.name} impossible : {e}")
+        return ch_id, st
+
+    results = await asyncio.gather(*(read(cid, ch, mem) for cid, (ch, mem) in channels.items()))
+    return dict(results)
+
+
+def alliance_stats_from_rows(rows: list[dict], members_by_channel: dict[int, set[str]]) -> dict[int, dict]:
+    """Même résultat que read_group_activity, à partir de messages déjà lus (utile pour les tests)."""
+    stats: dict[int, dict] = {}
+    for r in rows:
+        members = members_by_channel.get(r["ch_id"])
+        if not members or r["author_id"] not in members:
+            continue
+        st = stats.setdefault(r["ch_id"], {"messages": 0, "speakers": Counter(), "last": r["created"]})
+        st["messages"] += 1
+        st["speakers"][r["author_id"]] += 1
+        st["last"] = max(st["last"], r["created"])
+    return stats
+
+
+def build_alliances(stats: dict[int, dict], members_by_channel: dict[int, set[str]], min_messages: int = 10, min_speakers: int = 3) -> list[dict]:
+    """Groupes de 3+ qui discutent vraiment ensemble : assez de messages et au moins `min_speakers` membres qui écrivent.
+    Les salons ayant exactement les mêmes membres sont regroupés (`channels`). Triés par activité."""
+    merged: dict[frozenset, dict] = {}
+    for ch_id, st in stats.items():
+        members = frozenset(members_by_channel[ch_id])
+        if len(members) < 3 or st["messages"] < min_messages or len(st["speakers"]) < min_speakers:
+            continue
+        g = merged.setdefault(members, {"members": members, "messages": 0, "speakers": Counter(), "last": st["last"], "channels": []})
+        g["messages"] += st["messages"]
+        g["speakers"].update(st["speakers"])
+        g["last"] = max(g["last"], st["last"])
+        g["channels"].append((st["messages"], ch_id))
+    for g in merged.values():
+        g["channels"] = [cid for _, cid in sorted(g["channels"], reverse=True)]
+    return sorted(merged.values(), key=lambda g: g["messages"], reverse=True)
+
+
+def spring_layout(nodes: list[str], weights: dict[tuple[str, str], float], seed: int = 7, iterations: int = 400) -> dict[str, tuple[float, float]]:
+    """Placement des candidats : ceux qui partagent des groupes se rapprochent (Fruchterman-Reingold, sans dépendance). Coordonnées dans [0, 1]."""
+    rng = random.Random(seed)
+    n = len(nodes)
+    pos = {v: (0.5 + 0.35 * math.cos(2 * math.pi * i / n) + rng.uniform(-0.02, 0.02), 0.5 + 0.35 * math.sin(2 * math.pi * i / n) + rng.uniform(-0.02, 0.02)) for i, v in enumerate(nodes)}
+    k = 0.9 / math.sqrt(max(n, 1))
+    for step in range(iterations):
+        t = 0.1 * (1 - step / iterations) + 0.002
+        disp = {v: [0.0, 0.0] for v in nodes}
+        for i, u in enumerate(nodes):
+            for v in nodes[i + 1:]:
+                dx, dy = pos[u][0] - pos[v][0], pos[u][1] - pos[v][1]
+                d = math.hypot(dx, dy) or 0.001
+                f = k * k / d
+                disp[u][0] += dx / d * f; disp[u][1] += dy / d * f
+                disp[v][0] -= dx / d * f; disp[v][1] -= dy / d * f
+        for (u, v), w in weights.items():
+            dx, dy = pos[u][0] - pos[v][0], pos[u][1] - pos[v][1]
+            d = math.hypot(dx, dy) or 0.001
+            f = d * d / k * w
+            disp[u][0] -= dx / d * f; disp[u][1] -= dy / d * f
+            disp[v][0] += dx / d * f; disp[v][1] += dy / d * f
+        for v in nodes:
+            dx, dy = disp[v]
+            d = math.hypot(dx, dy) or 0.001
+            pos[v] = (pos[v][0] + dx / d * min(d, t), pos[v][1] + dy / d * min(d, t))
+    xs, ys = [p[0] for p in pos.values()], [p[1] for p in pos.values()]
+    sx, sy = (max(xs) - min(xs)) or 1, (max(ys) - min(ys)) or 1
+    return {v: ((pos[v][0] - min(xs)) / sx, (pos[v][1] - min(ys)) / sy) for v in nodes}
+
+
+def convex_hull(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    pts = sorted(set(points))
+    if len(pts) <= 2:
+        return pts
+    def cross(o, a, b): return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    lower, upper = [], []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0: lower.pop()
+        lower.append(p)
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0: upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
+def _load_font(size: int, bold: bool = False):
+    from PIL import ImageFont
+    names = (["DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf", "arialbd.ttf"] if bold else ["DejaVuSans.ttf", "LiberationSans-Regular.ttf", "arial.ttf"])
+    for name in names:
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            continue
+    try:
+        return ImageFont.load_default(size=size)   # Pillow >= 10.1
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def render_alliance_image(groups: list[dict], names: dict[str, str], isolated: list[str], days: int) -> Optional[bytes]:
+    """Carte des alliances en PNG : chaque groupe est une bulle colorée autour de ses membres ; l'anneau d'un candidat
+    montre tous ses groupes. Renvoie None si Pillow n'est pas installé."""
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None
+    groups = groups[:ALLIANCE_MAX_GROUPS]
+    nodes = sorted({p for g in groups for p in g["members"]}, key=lambda p: norm_name(names[p]))
+    top = max(g["messages"] for g in groups)
+    weights: dict[tuple[str, str], float] = {}
+    for g in groups:
+        w = (0.6 + 0.8 * g["messages"] / top) / max(1, len(g["members"]) - 1)
+        for i, u in enumerate(sorted(g["members"])):
+            for v in sorted(g["members"])[i + 1:]:
+                weights[(u, v)] = weights.get((u, v), 0) + w
+    f_title, f_name, f_leg, f_leg_b, f_num = _load_font(40, True), _load_font(21, True), _load_font(19), _load_font(21, True), _load_font(19, True)
+    MAP_W, LEG_W, TOP = 1180, 620, 150
+    tmp = ImageDraw.Draw(Image.new("RGB", (10, 10)))
+
+    def wrap(text: str, font, width: int) -> list[str]:
+        lines, cur = [], ""
+        for word in text.split(", "):
+            trial = (cur + ", " if cur else "") + word
+            if cur and tmp.textlength(trial, font=font) > width:
+                lines.append(cur + ",")
+                cur = word
+            else:
+                cur = trial
+        return lines + ([cur] if cur else [])
+
+    legend = []   # (couleur, titre, lignes de membres)
+    for i, g in enumerate(groups):
+        members = ", ".join(sorted((names[p] for p in g["members"]), key=norm_name))
+        legend.append((ALLIANCE_STYLE[i][0], f"{i + 1}  —  {g['messages']} messages", wrap(members, f_leg, LEG_W - 90)))
+    iso_lines = wrap("Hors groupes actifs : " + ", ".join(isolated), f_leg, LEG_W - 60) if isolated else []
+    legend_h = sum(34 + 26 * len(lines) + 22 for _, _, lines in legend) + (len(iso_lines) * 26 + 40 if iso_lines else 0)
+
+    # Groupes de candidats reliés entre eux = une « constellation » ; chacune est placée à part, puis on les range en rangées.
+    parent = {v: v for v in nodes}
+    def find(v):
+        while parent[v] != v:
+            parent[v] = parent[parent[v]]
+            v = parent[v]
+        return v
+    for g in groups:
+        first, *rest = list(g["members"])
+        for v in rest:
+            parent[find(v)] = find(first)
+    comps: dict[str, list[str]] = {}
+    for v in nodes:
+        comps.setdefault(find(v), []).append(v)
+    comp_list = sorted(comps.values(), key=lambda c: (-len(c), norm_name(names[c[0]])))
+    local, side = [], []
+    for c in comp_list:
+        lay = spring_layout(c, {k: w for k, w in weights.items() if k[0] in c}) if len(c) > 2 else {v: (0.15 + 0.7 * i, 0.5) for i, v in enumerate(c)}
+        xs, ys = [q[0] for q in lay.values()], [q[1] for q in lay.values()]
+        span = max(max(xs) - min(xs), max(ys) - min(ys)) or 1
+        offx, offy = (1 - (max(xs) - min(xs)) / span) / 2, (1 - (max(ys) - min(ys)) / span) / 2
+        local.append({v: ((lay[v][0] - min(xs)) / span + offx, (lay[v][1] - min(ys)) / span + offy) for v in c})
+        side.append(max(340, 200 * math.sqrt(len(c)) + 100))
+    rows_c, cur, cur_w = [], [], 0
+    for idx, sd in enumerate(side):
+        if cur and cur_w + sd > MAP_W - 40:
+            rows_c.append(cur); cur, cur_w = [], 0
+        cur.append(idx); cur_w += sd
+    rows_c.append(cur)
+    px, y_cursor = {}, TOP
+    for row in rows_c:
+        row_w, row_h = sum(side[i] for i in row), max(side[i] for i in row)
+        x_cursor = (MAP_W - row_w) / 2
+        for i in row:
+            for v, (cx, cy) in local[i].items():
+                px[v] = (x_cursor + 70 + cx * (side[i] - 140), y_cursor + 60 + cy * (row_h - 140 if len(row) == 1 else side[i] - 140))
+            x_cursor += side[i]
+        y_cursor += row_h
+    H = int(max(980, legend_h + 170, y_cursor + 90))
+    # on écarte les candidats trop proches pour que les noms restent lisibles
+    for _ in range(150):
+        moved = False
+        for i, u in enumerate(nodes):
+            for v in nodes[i + 1:]:
+                dx, dy = px[u][0] - px[v][0], px[u][1] - px[v][1]
+                d = math.hypot(dx, dy) or 0.01
+                if d < 125:
+                    push = (125 - d) / 2 / d
+                    px[u] = (px[u][0] + dx * push, px[u][1] + dy * push)
+                    px[v] = (px[v][0] - dx * push, px[v][1] - dy * push)
+                    moved = True
+        if not moved:
+            break
+    px = {v: (min(max(x, 70), MAP_W - 70), min(max(y, TOP + 30), H - 80)) for v, (x, y) in px.items()}
+    img = Image.new("RGBA", (MAP_W + LEG_W, H), (30, 31, 34, 255))
+
+    badge_at: dict[int, tuple[float, float]] = {}
+    for i in reversed(range(len(groups))):   # les groupes les plus actifs au-dessus
+        color = ALLIANCE_STYLE[i][0]
+        pad = 52 + (i % 3) * 8
+        cloud = [(px[p][0] + pad * math.cos(a * math.pi / 8), px[p][1] + pad * math.sin(a * math.pi / 8)) for p in groups[i]["members"] for a in range(16)]
+        hull = convex_hull(cloud)
+        layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+        d = ImageDraw.Draw(layer)
+        d.polygon(hull, fill=color + (58,))
+        d.line(hull + [hull[0]], fill=color + (235,), width=5, joint="curve")
+        img = Image.alpha_composite(img, layer)
+        badge_at[i] = min(hull, key=lambda q: q[1])   # le numéro du groupe se place sur son point le plus haut
+
+    draw = ImageDraw.Draw(img)
+    memberships: dict[str, list[int]] = {v: [] for v in nodes}
+    for i, g in enumerate(groups):
+        for p in g["members"]:
+            memberships[p].append(i)
+    for v in nodes:
+        x, y = px[v]
+        r = 27
+        draw.ellipse((x - r, y - r, x + r, y + r), fill=(43, 45, 49))
+        mem = memberships[v]
+        for j, gi in enumerate(mem):
+            span = 360 / len(mem)
+            draw.arc((x - r, y - r, x + r, y + r), start=-90 + j * span + (3 if len(mem) > 1 else 0), end=-90 + (j + 1) * span - (3 if len(mem) > 1 else 0) , fill=ALLIANCE_STYLE[gi][0], width=7)
+        label = str(len(mem))
+        draw.text((x, y), label, font=f_num, fill=(235, 235, 235), anchor="mm")
+        draw.text((x, y + r + 6), names[v], font=f_name, fill=(255, 255, 255), anchor="mt", stroke_width=4, stroke_fill=(30, 31, 34))
+
+    for i, (bx, by) in badge_at.items():
+        draw.ellipse((bx - 17, by - 17, bx + 17, by + 17), fill=ALLIANCE_STYLE[i][0], outline=(30, 31, 34), width=3)
+        draw.text((bx, by), str(i + 1), font=f_num, fill=(20, 20, 20), anchor="mm")
+
+    draw.text((40, 36), "CARTE DES ALLIANCES", font=f_title, fill=(255, 255, 255))
+    draw.text((42, 88), f"Groupes de 3+ · {days} derniers jours · numéro = groupe · chiffre = ses groupes", font=f_leg, fill=(160, 165, 172))
+    x0, y = MAP_W + 20, 40
+    draw.rectangle((MAP_W - 2, 0, MAP_W, H), fill=(60, 62, 67))
+    for color, title, lines in legend:
+        draw.rounded_rectangle((x0, y + 4, x0 + 26, y + 30), radius=6, fill=color)
+        draw.text((x0 + 40, y + 4), title, font=f_leg_b, fill=(255, 255, 255))
+        y += 34
+        for line in lines:
+            draw.text((x0 + 40, y), line, font=f_leg, fill=(190, 195, 202))
+            y += 26
+        y += 22
+    if iso_lines:
+        y += 8
+        for line in iso_lines:
+            draw.text((x0, y), line, font=f_leg, fill=(140, 145, 152))
+            y += 26
+    out = io.BytesIO()
+    img.convert("RGB").save(out, format="PNG", optimize=True)
+    return out.getvalue()
+
+
+def alliance_signature(groups: list[dict]) -> list[list[str]]:
+    return sorted(sorted(g["members"]) for g in groups)
+
+
+def diff_alliances(old_sig: list[list[str]], groups: list[dict], state: dict, old_eliminated: set[str]) -> list[str]:
+    """Phrases décrivant ce qui a changé depuis la dernière carte."""
+    names = state["players"]
+    label = lambda members: " · ".join(sorted((names.get(p, p) for p in members), key=norm_name))
+    old = {frozenset(x) for x in old_sig}
+    new = {g["members"] for g in groups}
+    removed, added = old - new, new - old
+    changes = []
+    for pid in [e["player"] for e in state["eliminations"] if e["player"] not in old_eliminated]:
+        changes.append(f"❌ **{names.get(pid, pid)}** est éliminé(e)")
+    for r in sorted(removed, key=lambda x: sorted(x)):
+        partner = next((a for a in sorted(added, key=lambda x: sorted(x)) if a < r and len(r - a) == 1), None)
+        if partner is not None:
+            changes.append(f"➖ {label(r)} devient {label(partner)}")
+            added.discard(partner)
+            continue
+        partner = next((a for a in sorted(added, key=lambda x: sorted(x)) if r < a and len(a - r) == 1), None)
+        if partner is not None:
+            changes.append(f"➕ {label(r)} s'agrandit : {label(partner)}")
+            added.discard(partner)
+            continue
+        changes.append(f"💔 Alliance dissoute : {label(r)}")
+    for a in sorted(added, key=lambda x: sorted(x)):
+        changes.append(f"🆕 Nouvelle alliance : {label(a)}")
+    return changes
+
+
+def alliance_embed(groups: list[dict], names: dict[str, str], isolated: list[str], changes: list[dict], has_image: bool) -> discord.Embed:
+    """Message lisible par les spectateurs : une ligne par alliance, avec le lien du salon à cliquer."""
+    lines = []
+    for i, g in enumerate(groups[:ALLIANCE_LIST_LIMIT]):
+        marker = ALLIANCE_STYLE[i][1] if i < ALLIANCE_MAX_GROUPS else "▫️"
+        members = " · ".join(sorted((names[p] for p in g["members"]), key=norm_name))
+        links = " ".join(f"<#{cid}>" for cid in g["channels"][:3])
+        last = f" · dernier message <t:{int(g['last'].timestamp())}:R>" if g.get("last") else ""
+        lines.append(f"{marker} **{i + 1}.** {members}\n　{g['messages']} messages{last} → {links}")
+    if len(groups) > ALLIANCE_LIST_LIMIT:
+        lines.append(f"*+ {len(groups) - ALLIANCE_LIST_LIMIT} autre(s) alliance(s) moins active(s).*")
+    intro = (f"Chaque alliance est un groupe de **3 candidats ou plus** qui discutent ensemble (derniers {ALLIANCE_DAYS} jours). "
+             "**Clique sur le salon** à droite d'une alliance pour lire sa conversation.\n\n")
+    embed = discord.Embed(title="🕸️ Carte des alliances", description=(intro + "\n".join(lines))[:4000] if lines else "*Aucune alliance de 3 candidats ou plus n'est active pour le moment.*", color=EMBED_COLORS[0])
+    count = Counter(p for g in groups for p in g["members"])
+    pivots = [f"**{names[p]}** ({n} alliances)" for p, n in sorted(count.items(), key=lambda kv: (-kv[1], norm_name(names[kv[0]]))) if n >= 2][:6]
+    if pivots:
+        embed.add_field(name="🔗 Aux carrefours (dans plusieurs alliances)", value=", ".join(pivots)[:1024], inline=False)
+    if isolated:
+        embed.add_field(name="🪑 Dans aucune alliance active", value=", ".join(isolated)[:1024], inline=False)
+    if changes:
+        embed.add_field(name="🔔 Dernières évolutions", value="\n".join(f"`{c['when']}` {c['text']}" for c in changes[-6:][::-1])[:1024], inline=False)
+    embed.set_footer(text="Mise à jour automatique à chaque nouvelle alliance ou élimination • aucun message n'est affiché ici")
+    embed.timestamp = datetime.now(timezone.utc)
+    if has_image:
+        embed.set_image(url="attachment://alliances.png")
+    return embed
+
+
+async def refresh_alliance_map(guild: discord.Guild, force: bool = False) -> str:
+    """Recalcule les alliances et met à jour (ou publie) la carte. Renvoie « updated », « unchanged » ou « no_channel »."""
+    async with alliance_lock:
+        channel = guild.get_channel(ALLIANCE_CHANNEL_ID)
+        if channel is None:
+            print(f"[alliances] salon {ALLIANCE_CHANNEL_ID} introuvable.")
+            return "no_channel"
+        state = load_lc_state()
+        saved = load_alliance_state()
+        members = group_members_by_channel(guild, state)
+        stats = await read_group_activity(members, ALLIANCE_DAYS)
+        groups = build_alliances(stats, {cid: mem for cid, (_, mem) in members.items()}, ALLIANCE_MIN_MESSAGES)
+        signature = alliance_signature(groups)
+        eliminated = {e["player"] for e in state["eliminations"]}
+        age_h = (datetime.now(timezone.utc) - datetime.fromisoformat(saved["updated"])).total_seconds() / 3600 if saved.get("updated") else None
+        if not force and saved.get("message_id") and signature == saved.get("signature") and eliminated == set(saved.get("eliminated", [])) \
+                and age_h is not None and age_h < ALLIANCE_FORCE_HOURS:
+            return "unchanged"
+
+        history = saved.get("changes", [])
+        if saved.get("message_id"):   # pas de « nouveautés » à la toute première publication
+            now_label = fmt_stamp(datetime.now(timezone.utc))
+            history += [{"when": now_label, "text": t} for t in diff_alliances(saved.get("signature", []), groups, state, set(saved.get("eliminated", [])))]
+        history = history[-12:]
+
+        names = {pid: state["players"].get(pid, pid) for pid in state["players"]}
+        shown = groups[:ALLIANCE_MAX_GROUPS]
+        in_groups = {p for g in groups for p in g["members"]}
+        isolated = sorted((names[p] for p in alive_ids(state) if p not in in_groups), key=norm_name)
+        image = await asyncio.to_thread(render_alliance_image, shown, names, isolated, ALLIANCE_DAYS) if shown else None
+        embed = alliance_embed(groups, names, isolated, history, image is not None)
+
+        message = None
+        if saved.get("message_id") and saved.get("channel_id") == channel.id:
+            try:
+                message = await channel.fetch_message(saved["message_id"])
+            except discord.NotFound:
+                message = None
+        try:
+            if message is not None:
+                await message.edit(embed=embed, attachments=[discord.File(io.BytesIO(image), filename="alliances.png")] if image else [])
+            else:
+                message = await channel.send(embed=embed, files=[discord.File(io.BytesIO(image), filename="alliances.png")] if image else [],
+                                             allowed_mentions=discord.AllowedMentions.none())
+                try:
+                    await message.pin()
+                except discord.HTTPException:
+                    pass
+        except discord.Forbidden:
+            print(f"[alliances] pas le droit d'écrire dans #{channel.name}.")
+            return "no_channel"
+        save_alliance_state({"message_id": message.id, "channel_id": channel.id, "signature": signature, "eliminated": sorted(eliminated),
+                             "updated": datetime.now(timezone.utc).isoformat(), "changes": history})
+        print(f"[alliances] carte mise à jour : {len(groups)} alliance(s).")
+        return "updated"
+
+
+def schedule_alliance_refresh(guild: discord.Guild, delay: int = 45) -> None:
+    """Mise à jour différée : plusieurs événements rapprochés (création de salons, ajouts de rôles, archivage) ne donnent qu'une seule mise à jour."""
+    global alliance_pending
+    if alliance_pending is not None and not alliance_pending.done():
+        alliance_pending.cancel()
+
+    async def later():
+        try:
+            await asyncio.sleep(delay)
+            await refresh_alliance_map(guild)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"[alliances] mise à jour impossible : {e}")
+
+    alliance_pending = asyncio.create_task(later())
+
+
+@tasks.loop(minutes=ALLIANCE_REFRESH_MINUTES)
+async def alliance_loop():
+    guild = bot.get_guild(GUILD_ID)
+    if guild is None:
+        return
+    try:
+        await refresh_alliance_map(guild)
+    except Exception as e:
+        print(f"[alliances] erreur de rafraîchissement : {e}")
+
+
+def _alliance_relevant(channel) -> bool:
+    return isinstance(channel, discord.TextChannel) and channel.guild.id == GUILD_ID and channel.category_id != ITW_CATEGORY_ID
+
+
+@bot.event
+async def on_guild_channel_create(channel):
+    if _alliance_relevant(channel):
+        schedule_alliance_refresh(channel.guild)
+
+
+@bot.event
+async def on_guild_channel_update(before, after):
+    if _alliance_relevant(after) and (before.overwrites != after.overwrites or before.name != after.name):
+        schedule_alliance_refresh(after.guild)
+
+
+@bot.event
+async def on_guild_channel_delete(channel):
+    if _alliance_relevant(channel):
+        schedule_alliance_refresh(channel.guild)
+
+
+@bot.tree.command(name="lc_alliances", description="[Staff] Met à jour la carte des alliances (sous-groupes de 3+) tout de suite")
+@app_commands.guild_only()
+@staff_only()
+async def lc_alliances(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        result = await refresh_alliance_map(interaction.guild, force=True)
+    except Exception as e:
+        print(f"Erreur /lc_alliances : {e}")
+        await interaction.followup.send("Je n'ai pas réussi à construire la carte, regarde les logs.", ephemeral=True)
+        return
+    if result == "no_channel":
+        await interaction.followup.send(f"Je ne peux pas écrire dans le salon {ALLIANCE_CHANNEL_ID} (introuvable ou permissions manquantes).", ephemeral=True)
+        return
+    saved = load_alliance_state()
+    channel = interaction.guild.get_channel(ALLIANCE_CHANNEL_ID)
+    extra = "" if _pillow_available() else "\n⚠️ Pillow n'est pas installé : ajoute `Pillow` à requirements.txt pour avoir l'image (la liste est publiée en attendant)."
+    await interaction.followup.send(f"✅ Carte des alliances mise à jour dans {channel.mention} : https://discord.com/channels/{interaction.guild.id}/{channel.id}/{saved['message_id']}{extra}", ephemeral=True)
+
+
+def _pillow_available() -> bool:
+    try:
+        import PIL  # noqa: F401
+        return True
+    except ImportError:
+        return False
 
 
 # ---------- /relation : ce que X pense de Y, ce que Y pense de X ----------
@@ -3987,6 +4562,7 @@ async def eliminer_candidat(interaction: discord.Interaction, role_candidat: dis
         lines.append(f"✂️ **{len(trimmed)} salon(s) à 4+ conservé(s)** (candidat retiré, groupe restant inédit) : {', '.join(c.mention for c in trimmed)}")
     lines.append("🔒 Le candidat n'a plus accès à ces salons.")
 
+    schedule_alliance_refresh(interaction.guild, delay=30)   # la carte des alliances est mise à jour (sans l'éliminé)
     await interaction.followup.send("\n".join(lines)[:2000], ephemeral=True)
 
 
