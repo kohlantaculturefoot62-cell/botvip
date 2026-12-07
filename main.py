@@ -5133,6 +5133,325 @@ async def top_duos_cmd(interaction: discord.Interaction, jours: app_commands.Ran
         await interaction.followup.send(f"✅ Classement publié dans {suivi.mention} : {msg.jump_url}", ephemeral=True)
 
 
+# ---------- /classement : le classement public des joueurs en jeu (critères séparés, twist Promotion) ----------
+
+PROMOTION_FROM = int(os.getenv("PROMOTION_FROM", "8"))   # le twist Promotion s'applique à partir du F8 (après les effets de l'éliminé du F9)
+PROMO_QUEENS = {"tour_saumon": "reine_saumon", "tour_caramel": "reine_caramel"}          # toutes les tours deviennent des reines (même couleur)
+PROMO_KINGS = {"cavalier_saumon": "roi_saumon", "cavalier_caramel": "roi_caramel"}       # un cavalier de chaque couleur devient roi (tiré au sort)
+RANK_WEIGHTS = {"gestion": 0.30, "social": 0.25, "pieces": 0.25, "surete": 0.20}
+RANKING_COOLDOWN = 90
+RANKING_REUSE = 15 * 60
+ranking_last_call: dict[int, float] = {}
+ranking_last_post: dict[str, tuple[float, str]] = {}
+PIECE_WORDS = ("tour", "tours", "cavalier", "cavaliers", "fou", "fous", "reine", "reines", "roi", "rois", "avocat", "avocats", "juge", "juges", "saumon", "caramel", "pièce", "pièces", "piece", "pieces")
+
+TWIST_TEXT = """TWIST 2 : PROMOTION (annoncé aux joueurs dès le F16, appliqué à partir du F8, après l'annonce des effets de l'éliminé du F9).
+- Toutes les TOURS encore présentes dans les listes deviennent des REINES (même couleur : tour saumon → reine saumon, tour caramel → reine caramel).
+- Dans chaque liste, UN cavalier survivant de chaque couleur devient ROI (tiré au sort parmi ceux encore en jeu ; cavalier caramel → roi caramel, cavalier saumon → roi saumon).
+- Les joueurs ont 8 tours pour anticiper : garder les pièces qui vont devenir précieuses, se débarrasser avant celles qui deviendraient dangereuses."""
+
+
+def promotion_active(state: dict) -> bool:
+    return len(alive_ids(state)) <= PROMOTION_FROM
+
+
+def promotion_weight(n_alive: int) -> float:
+    """Poids de la promotion dans la valeur d'une liste : 1 une fois le twist appliqué, qui grandit à mesure qu'on s'en approche (0,3 au minimum)."""
+    return 1.0 if n_alive <= PROMOTION_FROM else max(0.3, 1 - (n_alive - PROMOTION_FROM) / 10)
+
+
+def promotion_delta(pieces: list[str]) -> float:
+    """Variation du score d'une liste après promotion : chaque tour → reine, et un cavalier de chaque couleur présent → roi."""
+    delta = sum(PIECES[PROMO_QUEENS[p]]["score"] - PIECES[p]["score"] for p in pieces if p in PROMO_QUEENS)
+    delta += sum(PIECES[king]["score"] - PIECES[k]["score"] for k, king in PROMO_KINGS.items() if k in pieces)
+    return delta
+
+
+def ranking_pieces_scores(state: dict) -> dict[str, dict]:
+    """Valeur 0-100 de la liste de chaque joueur en vie : pièces dont la cible est encore en jeu + effet de la promotion (pondéré selon la proximité du F8)."""
+    alive = alive_ids(state)
+    w = promotion_weight(len(alive))
+    info = {}
+    for pid in alive:
+        left = [p for t, p in state["lists"].get(pid, {}).items() if t in alive and t != pid]
+        base = sum(PIECES[p]["score"] for p in left)
+        delta = promotion_delta(left)
+        info[pid] = {"left": left, "base": base, "delta": delta, "net": base + w * delta}
+    if not info:
+        return {}
+    lo, hi = min(v["net"] for v in info.values()), max(v["net"] for v in info.values())
+    for v in info.values():
+        v["score"] = 50.0 if hi == lo else (v["net"] - lo) / (hi - lo) * 100
+    return info
+
+
+def piece_counts_text(pieces: list[str]) -> dict[str, int]:
+    """Combien de pièces de chaque sorte il reste dans une liste (jamais LESQUELLES représentent quels joueurs)."""
+    counts = Counter(PIECES[p]["label"] for p in pieces)
+    return dict(sorted(counts.items()))
+
+
+def scrub_piece_leaks(comment: str, own_name: str, names: list[str]) -> str:
+    """Retire d'un commentaire public toute phrase qui associe un nom de joueur et une pièce (qui représente quoi reste secret)."""
+    others = [norm_name(n) for n in names if norm_name(n) and norm_name(n) != norm_name(own_name)]
+    kept = []
+    for sentence in re.split(r"(?<=[.!?;])\s+", comment.strip()):
+        low = " " + norm_for_match(sentence) + " "
+        has_piece = any(f" {w} " in low for w in PIECE_WORDS)
+        has_other = any(o in norm_name(sentence) for o in others)
+        if has_piece and has_other:
+            continue
+        kept.append(sentence)
+    return " ".join(kept).strip() or "—"
+
+
+def score_color(value: float) -> tuple[int, int, int]:
+    """Rouge (0) → orange (50) → vert (100)."""
+    stops = [(0, (237, 66, 69)), (50, (250, 166, 26)), (100, (87, 242, 135))]
+    value = max(0.0, min(100.0, value))
+    for (v0, c0), (v1, c1) in zip(stops, stops[1:]):
+        if value <= v1:
+            t = (value - v0) / (v1 - v0)
+            return tuple(int(c0[i] + (c1[i] - c0[i]) * t) for i in range(3))
+    return stops[-1][1]
+
+
+def render_ranking_image(rows: list[dict], subtitle: str) -> Optional[bytes]:
+    """Le classement en une image : rang, joueur, total, puis une barre colorée par critère."""
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None
+    if not rows:
+        return None
+    f_title, f_sub, f_head = _load_font(36, True), _load_font(21), _load_font(18, True)
+    f_name, f_total, f_num, f_tag, f_rank = _load_font(26, True), _load_font(32, True), _load_font(22, True), _load_font(17, True), _load_font(22, True)
+    probe = ImageDraw.Draw(Image.new("RGB", (10, 10)))
+    tl = lambda text, font: probe.textlength(text, font=font)
+    pad, row_h, top, bar_w, gap = 34, 62, 150, 150, 26
+    names = [elim_clean_name(r["name"]) for r in rows]
+    name_w = max(tl(n, f_name) + (tl("nominé", f_tag) + 34 if r["nominated"] else 0) for n, r in zip(names, rows))
+    x_name = pad + 64
+    x_total = int(x_name + name_w + gap + 10)
+    cols = [("GESTION", "gestion"), ("SOCIAL", "social"), ("PIÈCES", "pieces"), ("SÛRETÉ", "surete")]
+    x_cols = [x_total + 130 + i * (bar_w + gap) for i in range(len(cols))]
+    width = int(max(x_cols[-1] + bar_w + pad, 980))
+    height = top + row_h * len(rows) + 30
+    img = Image.new("RGB", (width, height), (43, 45, 49))
+    d = ImageDraw.Draw(img)
+    d.rectangle([0, 0, width, 112], fill=(32, 34, 37))
+    d.text((pad, 20), "Classement du moment", font=f_title, fill=(255, 255, 255))
+    d.text((pad, 70), subtitle, font=f_sub, fill=(181, 186, 193))
+    d.text((x_name, 124), "JOUEUR", font=f_head, fill=(128, 132, 142))
+    d.text((x_total, 124), "TOTAL", font=f_head, fill=(128, 132, 142))
+    for (label, _), x in zip(cols, x_cols):
+        d.text((x, 124), label, font=f_head, fill=(128, 132, 142))
+    badge = {1: (255, 215, 0), 2: (192, 192, 192), 3: (205, 127, 50)}
+    for i, (r, name) in enumerate(zip(rows, names)):
+        y = top + i * row_h
+        cy = y + (row_h - 2) // 2
+        d.rectangle([0, y, width, y + row_h - 2], fill=(49, 51, 56) if i % 2 == 0 else (43, 45, 49))
+        d.ellipse([pad, cy - 19, pad + 38, cy + 19], fill=badge.get(r["rank"], (78, 80, 88)))
+        d.text((pad + 19, cy), str(r["rank"]), font=f_rank, fill=(30, 30, 30) if r["rank"] in badge else (235, 235, 235), anchor="mm")
+        d.text((x_name, cy), name, font=f_name, fill=(255, 255, 255), anchor="lm")
+        if r["nominated"]:
+            tx = x_name + tl(name, f_name) + 14
+            tw = tl("nominé", f_tag)
+            d.rounded_rectangle([tx, cy - 14, tx + tw + 20, cy + 14], radius=14, fill=(250, 166, 26))
+            d.text((tx + 10, cy), "nominé", font=f_tag, fill=(30, 30, 30), anchor="lm")
+        d.text((x_total, cy), f"{r['total']:.0f}", font=f_total, fill=score_color(r["total"]), anchor="lm")
+        for (_, key), x in zip(cols, x_cols):
+            value = r[key]
+            d.rounded_rectangle([x, cy - 9, x + bar_w, cy + 9], radius=9, fill=(30, 31, 34))
+            if value > 0:
+                d.rounded_rectangle([x, cy - 9, x + max(18, bar_w * value / 100), cy + 9], radius=9, fill=score_color(value))
+            d.text((x + bar_w, cy - 22), f"{value:.0f}", font=f_tag, fill=(181, 186, 193), anchor="rm")
+    out = io.BytesIO()
+    img.save(out, format="PNG", optimize=True)
+    return out.getvalue()
+
+
+def twist_status_line(state: dict) -> str:
+    n = len(alive_ids(state))
+    if n <= PROMOTION_FROM:
+        return f"🔄 **Twist Promotion actif** (F{n}) : tours → reines, un cavalier par couleur → roi."
+    left = n - PROMOTION_FROM
+    return f"🔄 **Twist Promotion** : s'applique dès le F{PROMOTION_FROM} (après les effets de l'éliminé du F{PROMOTION_FROM + 1}) — encore {left} élimination{'s' if left > 1 else ''} avant."
+
+
+async def analyze_public_ranking(guild: discord.Guild, hours: int) -> dict:
+    state = load_lc_state()
+    if not state["lists"]:
+        raise ValueError("Les listes ne sont pas importées : un orga doit d'abord utiliser /lc_importer_salon.")
+    names = state["players"]
+    alive = alive_ids(state)
+    code_to_pid, pid_to_code = make_player_codes(alive)
+    status = compute_player_status(state)
+    pieces_info = ranking_pieces_scores(state)
+    transcript, stats = await collect_messages(guild, hours, set(roster_ids(state)))
+    w = promotion_weight(len(alive))
+
+    per_player = []
+    for pid in alive:
+        info = pieces_info[pid]
+        per_player.append({
+            "code": pid_to_code[pid], "nom": names[pid], "nominé": pid in state["nominees"],
+            "messages": stats["per_author"].get(pid, 0),
+            "pièces_restantes_(nombre par sorte, sans savoir quel joueur chacune représente)": piece_counts_text(info["left"]),
+            "nombre_de_pièces_restantes": len(info["left"]),
+            "effet_de_la_promotion_sur_sa_liste": "renforce sa liste" if info["delta"] > 0.4 else "affaiblit sa liste" if info["delta"] < -0.4 else "neutre",
+            "valeur_de_sa_liste_0_100_(calculée)": round(info["score"]),
+            "effets_déjà_vécus": [PIECES[h["effect"]]["label"] if h["effect"] else "aucun" for h in status[pid]["history"]],
+        })
+
+    prompt = f"""Tu prépares le CLASSEMENT PUBLIC du moment des joueurs encore en jeu, destiné aux SPECTATEURS (et lu aussi par les joueurs).
+
+{JOURNAL_BRIEF.replace('{pieces}', PIECES_RULES_TEXT)}
+
+ÉTAT DE LA PARTIE :
+{build_state_brief(state)}
+
+{TWIST_TEXT}
+Situation du twist : {'ACTIF depuis le F' + str(len(alive)) + ' (les tours sont des reines, un cavalier de chaque couleur est un roi)' if promotion_active(state) else 'pas encore appliqué (F' + str(len(alive)) + ' actuellement) ; il s\'applique dès le F' + str(PROMOTION_FROM) + ' : les joueurs qui anticipent ont un avantage, ' + f'{w:.0%}' + ' de son poids est déjà intégré à la valeur calculée des listes'}.
+
+DONNÉES PAR JOUEUR EN VIE (calculées par le bot — fiables) :
+{json.dumps(per_player, ensure_ascii=False, indent=1)}
+
+INTERACTIONS DIRECTES ({hours} dernières heures) :
+{format_pairs(stats, state['players'])}
+
+TRANSCRIPTION ({stats['total']} messages) :
+{transcript or '(aucun message)'}
+
+MISSION : pour CHAQUE joueur en vie, donne trois notes de 0 à 100 et un commentaire :
+- "gestion" : comment il/elle gère le jeu AUJOURD'HUI (sur la fenêtre analysée) : initiative, stratégie lisible et cohérente, adaptation, sang-froid, erreurs, mensonges découverts, gestion des nominations. 100 = excellente journée, 0 = journée désastreuse ou absence totale.
+- "social" : solidité de sa position sociale : alliés fiables, duo solide, influence, centralité dans les discussions. 100 = très bien entouré, 0 = isolé.
+- "menace" : à quel point les autres le/la perçoivent comme une MENACE POUR LA SUITE de la partie (fort joueur, bien placé pour gagner, dangereux en fin de partie, trop de pièces utiles, stratège) ET donc susceptible d'être ciblé(e). 100 = tout le monde veut l'éliminer ou le craint, 0 = personne ne le/la voit comme un danger.
+- "commentaire" : 25 à 35 mots, factuel et piquant, sur SA situation (ce qui le/la classe là). Tu peux parler des pièces qu'il lui reste (combien, de quelle sorte) et de l'effet de la promotion sur sa liste, d'après les données ci-dessus.
+
+INTERDIT (la partie est en cours, ce texte est PUBLIC) : ne dis JAMAIS quel joueur est représenté par quelle pièce dans une liste, ni quelle pièce un joueur a sur un autre. Tu ne peux citer une pièce qu'en nombre et en sorte (« il lui reste 2 tours et un fou »), jamais associée au nom d'un autre joueur. Ne révèle rien des listes autrement que par ce que disent publiquement les joueurs. N'utilise jamais le nom d'un joueur pour un autre ; ne mentionne jamais de fuseau horaire.
+Si un joueur a peu parlé, base-toi sur les données et dis que l'incertitude est grande.
+Désigne chaque joueur par son "code" (J1, J2…), jamais par son nom.
+
+Réponds UNIQUEMENT par un JSON valide, sans texte autour :
+{{"joueurs":[{{"code":"<code>","gestion":<0-100>,"social":<0-100>,"menace":<0-100>,"commentaire":"<texte>"}}]}}"""
+
+    answer = await ask_claude(LC_SYSTEM, prompt, max_tokens=7000)
+    data = find_json_with_key(answer, "joueurs")
+    items: dict[str, dict] = {}
+    for j in data.get("joueurs", []):
+        if isinstance(j, dict):
+            pid = match_player(item_ref(j), code_to_pid, names, set(alive))
+            if pid:
+                items[pid] = j
+    if len(items) < len(alive):
+        print(f"[classement public] {len(items)}/{len(alive)} joueurs reconnus. Réponse brute : {answer[:600]}")
+    rows = []
+    all_names = [names[p] for p in alive]
+    for pid in alive:
+        item = items.get(pid, {})
+        gestion = clamp_number(item.get("gestion"), 50, 0, 100)
+        social = clamp_number(item.get("social"), 50, 0, 100)
+        menace = clamp_number(item.get("menace"), 50, 0, 100)
+        pieces = pieces_info[pid]["score"]
+        surete = 100 - menace
+        total = (RANK_WEIGHTS["gestion"] * gestion + RANK_WEIGHTS["social"] * social + RANK_WEIGHTS["pieces"] * pieces + RANK_WEIGHTS["surete"] * surete)
+        comment = scrub_piece_leaks(str(item.get("commentaire", "—")), names[pid], all_names) if item else "Pas assez d'éléments pour l'évaluer : notes neutres."
+        rows.append({"pid": pid, "name": names[pid], "nominated": pid in state["nominees"], "gestion": gestion, "social": social, "pieces": pieces,
+                     "surete": surete, "menace": menace, "total": total, "comment": comment, "pieces_left": len(pieces_info[pid]["left"])})
+    rows.sort(key=lambda r: (-r["total"], norm_name(r["name"])))
+    for rank, r in enumerate(rows, 1):
+        r["rank"] = rank
+    print(f"[classement public] {len(rows)} joueurs, {stats['total']} messages lus, {len(items)} évalués par l'IA.")
+    return {"rows": rows, "hours": hours, "messages": stats["total"], "twist": twist_status_line(state), "players": len(alive)}
+
+
+def ranking_embeds(result: dict, has_image: bool) -> list[discord.Embed]:
+    rows = result["rows"]
+    legend = ("**Total** = 30 % gestion du jeu aujourd'hui · 25 % position sociale · 25 % pièces restantes (promotion comprise) · 20 % sûreté (100 − menace perçue pour la suite).\n"
+              f"*Fenêtre analysée : {result['hours']} dernières heures, {result['messages']} messages.*")
+    head = discord.Embed(title="🏆 Classement du moment", description=f"{result['twist']}\n\n{legend}", color=EMBED_COLORS[0])
+    if has_image:
+        head.set_image(url="attachment://classement.png")
+    else:   # sans Pillow : liste simple
+        head.description += "\n\n" + "\n".join(f"**{r['rank']}. {r['name']}** — {r['total']:.0f}/100 (gestion {r['gestion']:.0f} · social {r['social']:.0f} · pièces {r['pieces']:.0f} · sûreté {r['surete']:.0f})" for r in rows)
+    embeds = [head]
+    chunk, size = [], 0
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    for r in rows:
+        rank_label = medals.get(r["rank"]) or f"**{r['rank']}.**"
+        line = f"{rank_label} **{r['name']}**{' ⚠️' if r['nominated'] else ''} · {r['pieces_left']} pièce{'s' if r['pieces_left'] > 1 else ''} — {r['comment']}"
+        if size + len(line) > 3500 and chunk:
+            embeds.append(discord.Embed(description="\n\n".join(chunk), color=EMBED_COLORS[0]))
+            chunk, size = [], 0
+        chunk.append(line)
+        size += len(line) + 2
+    if chunk:
+        embeds.append(discord.Embed(description="\n\n".join(chunk), color=EMBED_COLORS[0]))
+    embeds[-1].set_footer(text="⚠️ = nominé(e) • Généré par IA d'après les conversations et les pièces restantes (sans dévoiler qui représente quoi) • peut contenir des erreurs")
+    return embeds
+
+
+@bot.tree.command(name="classement", description="Classement du moment des joueurs en jeu : gestion, position sociale, pièces restantes, menace perçue")
+@app_commands.describe(heures="Fenêtre de conversations analysée en heures (6 à 72, défaut 24)")
+@app_commands.guild_only()
+async def classement_cmd(interaction: discord.Interaction, heures: app_commands.Range[int, 6, 72] = 24):
+    if not can_use_duo(interaction.user):  # spectateurs, admins et Juges Suprêmes
+        await interaction.response.send_message("⛔ Réservé aux spectateurs et aux orgas.", ephemeral=True)
+        return
+    suivi = find_suivi_channel(interaction.guild)
+    if suivi is None:
+        await interaction.response.send_message("Je ne trouve pas le salon « suivi-candidat » : prévenez un orga.", ephemeral=True)
+        return
+    now = asyncio.get_event_loop().time()
+    key = f"{heures}:{len(alive_ids(load_lc_state()))}:{len(load_lc_state()['eliminations'])}"
+    done = ranking_last_post.get(key)
+    if done and now - done[0] < RANKING_REUSE:   # même classement demandé il y a moins de 15 min : on renvoie vers le message existant
+        await interaction.response.send_message(f"✅ Ce classement vient d'être publié, il est ici : {done[1]}", ephemeral=True)
+        return
+    last = ranking_last_call.get(interaction.user.id)
+    if last is not None and now - last < RANKING_COOLDOWN:
+        await interaction.response.send_message("⏳ Doucement, réessaie dans un instant.", ephemeral=True)
+        return
+    ranking_last_call[interaction.user.id] = now
+    here = interaction.channel_id == suivi.id
+    await interaction.response.defer(ephemeral=not here, thinking=True)
+    try:
+        async with question_semaphore:
+            result = await analyze_public_ranking(interaction.guild, heures)
+    except ValueError as e:
+        ranking_last_call.pop(interaction.user.id, None)
+        await interaction.followup.send(str(e), ephemeral=True)
+        return
+    except Exception as e:
+        print(f"Erreur /classement : {e}")
+        ranking_last_call.pop(interaction.user.id, None)
+        await interaction.followup.send("Je n'ai pas réussi à faire le classement (API IA, lecture des salons), réessaie dans un instant.", ephemeral=True)
+        return
+    image = await asyncio.to_thread(render_ranking_image, result["rows"], f"{result['players']} joueurs en jeu · {result['hours']} h de conversations analysées")
+    tag = discord.AllowedMentions(users=[interaction.user], roles=False, everyone=False)
+    first_post = []
+
+    async def post(**kw):
+        if not first_post:
+            kw["content"] = f"🏆 Classement demandé par {interaction.user.mention}"
+            if image:
+                kw["file"] = discord.File(io.BytesIO(image), filename="classement.png")
+        kw["allowed_mentions"] = tag
+        msg = await (interaction.followup.send(**kw) if here else suivi.send(**kw))
+        first_post.append(msg)
+
+    try:
+        await send_embeds(post, ranking_embeds(result, image is not None))
+    except discord.Forbidden:
+        await interaction.followup.send(f"Je n'ai pas le droit d'écrire dans {suivi.mention} : prévenez un orga.", ephemeral=True)
+        return
+    if first_post:
+        ranking_last_post[key] = (asyncio.get_event_loop().time(), first_post[0].jump_url)
+        if not here:
+            await interaction.followup.send(f"✅ Classement publié dans {suivi.mention} : {first_post[0].jump_url}", ephemeral=True)
+
+
 @bot.tree.command(name="candidat", description="Résumé du jeu d'un candidat : moments clés, relations, citations")
 @app_commands.describe(joueur="Le candidat à résumer", jours="Nombre de jours analysés (1 à 7, défaut 4)")
 @app_commands.autocomplete(joueur=story_player_autocomplete)
