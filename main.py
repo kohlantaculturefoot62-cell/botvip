@@ -5754,9 +5754,120 @@ def plan_channel_action(participants: set[int], candidate_id: int, other_sets: l
     return "retirer"
 
 
+# ---------- Salons vocaux privés entre candidats ----------
+
+VOCAL_CATEGORY_ID = int(os.getenv("VOCAL_CATEGORY_ID", "1582417200051134676"))
+VOCAL_PREFIX = "🎙️"
+VOCAL_MAX_ROLES = 8
+# Ce qu'un spectateur ne peut PAS faire dans un vocal (il peut seulement voir le salon, écouter et lire).
+SPECTATOR_VOCAL_DENIED = (
+    "speak", "stream", "use_voice_activation", "priority_speaker", "request_to_speak", "use_soundboard", "use_external_sounds",
+    "use_embedded_activities", "send_messages", "send_messages_in_threads", "send_tts_messages", "send_voice_messages", "send_polls",
+    "add_reactions", "attach_files", "embed_links", "use_external_emojis", "use_external_stickers", "use_application_commands",
+    "create_public_threads", "create_private_threads", "mention_everyone", "manage_messages",
+)
+
+
+def make_overwrite(allow: tuple = (), deny: tuple = ()) -> discord.PermissionOverwrite:
+    """PermissionOverwrite qui ignore les permissions inconnues de la version de discord.py installée."""
+    valid = getattr(discord.Permissions, "VALID_FLAGS", None)
+    flags = {name: True for name in allow}
+    flags.update({name: False for name in deny})
+    if isinstance(valid, (set, frozenset, dict, list, tuple)):
+        flags = {k: v for k, v in flags.items() if k in valid}
+    return discord.PermissionOverwrite(**flags)
+
+
+def vocal_overwrites_active(guild, candidate_roles, role_spectateurs, role_orgas) -> dict:
+    ow = {guild.default_role: make_overwrite(deny=("view_channel",)), guild.me: make_overwrite(
+        allow=("view_channel", "connect", "speak", "send_messages", "manage_channels", "manage_permissions", "read_message_history"))}
+    for role in candidate_roles:
+        ow[role] = make_overwrite(allow=("view_channel", "connect", "speak", "stream", "use_voice_activation", "send_messages",
+                                         "read_message_history", "add_reactions", "attach_files", "embed_links"))
+    if role_spectateurs:
+        ow[role_spectateurs] = make_overwrite(allow=("view_channel", "connect", "read_message_history"), deny=SPECTATOR_VOCAL_DENIED)
+    if role_orgas:
+        ow[role_orgas] = make_overwrite(allow=("view_channel", "connect", "speak", "send_messages", "read_message_history", "mute_members", "move_members"))
+    return ow
+
+
+def vocal_overwrites_archived(guild, role_spectateurs, role_orgas) -> dict:
+    ow = {guild.default_role: make_overwrite(deny=("view_channel",)), guild.me: make_overwrite(allow=("view_channel", "connect", "send_messages", "manage_channels"))}
+    if role_spectateurs:
+        ow[role_spectateurs] = make_overwrite(allow=("view_channel", "read_message_history"), deny=SPECTATOR_VOCAL_DENIED + ("connect",))
+    if role_orgas:
+        ow[role_orgas] = make_overwrite(allow=("view_channel", "read_message_history"), deny=("connect", "speak", "send_messages"))
+    return ow
+
+
+def vocal_role_ids(channel) -> set[int]:
+    """Rôles de candidats d'un vocal (ceux qui ont l'accès explicitement autorisé)."""
+    return {t.id for t, o in channel.overwrites.items()
+            if isinstance(t, discord.Role) and (o.view_channel is True or o.read_messages is True) and not t.managed and len(t.members) <= 1}
+
+
+def vocals_of_role(guild, role_id: int) -> list:
+    """Vocaux actifs de la catégorie des vocaux dont le candidat fait partie."""
+    cat = guild.get_channel(VOCAL_CATEGORY_ID)
+    channels = list(getattr(cat, "channels", []) or [])
+    return [c for c in channels if isinstance(c, discord.VoiceChannel) and not c.name.startswith(ARCHIVED_PREFIX) and role_id in vocal_role_ids(c)]
+
+
+@bot.tree.command(name="creer_vocal", description="[Staff] Crée un salon vocal privé entre 2 candidats ou plus (les spectateurs peuvent écouter, pas participer)")
+@app_commands.describe(candidat_1="Rôle du 1er candidat", candidat_2="Rôle du 2e candidat", candidat_3="Rôle du 3e candidat (facultatif)",
+                       candidat_4="4e (facultatif)", candidat_5="5e (facultatif)", candidat_6="6e (facultatif)",
+                       candidat_7="7e (facultatif)", candidat_8="8e (facultatif)")
+@app_commands.guild_only()
+@est_orga_ou_admin()
+async def creer_vocal(interaction: discord.Interaction, candidat_1: discord.Role, candidat_2: discord.Role,
+                      candidat_3: Optional[discord.Role] = None, candidat_4: Optional[discord.Role] = None,
+                      candidat_5: Optional[discord.Role] = None, candidat_6: Optional[discord.Role] = None,
+                      candidat_7: Optional[discord.Role] = None, candidat_8: Optional[discord.Role] = None):
+    await interaction.response.defer(ephemeral=True)
+    guild = interaction.guild
+    role_spectateurs = discord.utils.get(guild.roles, name=ROLE_SPECTATEURS_NAME)
+    role_orgas = guild.get_role(JUGES_SUPREMES_ID)
+    chosen, seen = [], set()
+    for role in (candidat_1, candidat_2, candidat_3, candidat_4, candidat_5, candidat_6, candidat_7, candidat_8):
+        if role is None or role.id in seen:
+            continue
+        seen.add(role.id)
+        chosen.append(role)
+    forbidden = {guild.default_role.id} | {r.id for r in (role_spectateurs, role_orgas) if r}
+    bad = [r for r in chosen if r.id in forbidden or r.managed or r.permissions.administrator]
+    if bad:
+        await interaction.followup.send("⛔ Ces rôles ne sont pas des rôles de candidats : " + ", ".join(r.mention for r in bad), ephemeral=True)
+        return
+    if len(chosen) < 2:
+        await interaction.followup.send("⛔ Il faut au moins 2 candidats différents.", ephemeral=True)
+        return
+    category = guild.get_channel(VOCAL_CATEGORY_ID)
+    if not isinstance(category, discord.CategoryChannel):
+        await interaction.followup.send("⛔ Je ne trouve pas la catégorie des vocaux (VOCAL_CATEGORY_ID).", ephemeral=True)
+        return
+    wanted = {r.id for r in chosen}
+    for existing in category.voice_channels:
+        if not existing.name.startswith(ARCHIVED_PREFIX) and vocal_role_ids(existing) == wanted:
+            await interaction.followup.send(f"ℹ️ Ce vocal existe déjà : {existing.mention}", ephemeral=True)
+            return
+    if len(category.channels) >= MAX_CHANNELS_PER_CATEGORY:
+        await interaction.followup.send("⛔ La catégorie des vocaux est pleine (50 salons).", ephemeral=True)
+        return
+    name = (VOCAL_PREFIX + "-".join(r.name for r in sorted(chosen, key=lambda r: norm_name(r.name))))[:100]
+    try:
+        channel = await guild.create_voice_channel(name, category=category, overwrites=vocal_overwrites_active(guild, chosen, role_spectateurs, role_orgas),
+                                                   reason=f"Vocal créé par {interaction.user}")
+    except discord.Forbidden:
+        await interaction.followup.send("⛔ Je n'ai pas la permission de créer des salons dans cette catégorie.", ephemeral=True)
+        return
+    await interaction.followup.send(f"🎙️ Vocal créé : {channel.mention} — {', '.join(r.mention for r in chosen)}\n"
+                                    f"Les spectateurs peuvent le voir et écouter, mais ni parler, ni écrire, ni réagir.",
+                                    ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
 @bot.tree.command(
     name="eliminer_candidat",
-    description="Archive les salons duo/trio d'un candidat éliminé et le retire des salons à 4+ (sauf doublon).",
+    description="Archive les salons duo/trio et les vocaux d'un candidat éliminé, le retire des salons à 4+ (sauf doublon).",
 )
 @app_commands.describe(role_candidat="Le rôle du candidat éliminé (ex: @Lucas)")
 @app_commands.guild_only()
@@ -5773,14 +5884,15 @@ async def eliminer_candidat(interaction: discord.Interaction, role_candidat: dis
     # Tous les salons de groupe actifs et leurs participants (rôles de candidats).
     groups: dict[int, tuple[discord.TextChannel, set[int]]] = {}
     for channel in guild.channels:
-        if isinstance(channel, discord.CategoryChannel) or channel.name.startswith(ARCHIVED_PREFIX):
+        if isinstance(channel, discord.CategoryChannel) or channel.name.startswith(ARCHIVED_PREFIX) or channel.category_id == VOCAL_CATEGORY_ID:
             continue
         ids = channel_candidate_role_ids(channel, ignored_ids, {role_candidat.id})
         if 2 <= len(ids) <= MAX_GROUP_SIZE:  # écarte les salons perso (1 rôle) et les salons communs
             groups[channel.id] = (channel, ids)
 
     targeted = [(ch, ids) for ch, ids in groups.values() if role_candidat.id in ids]
-    if not targeted:
+    vocals = vocals_of_role(guild, role_candidat.id)
+    if not targeted and not vocals:
         await interaction.followup.send(f"ℹ️ Aucun salon de groupe actif trouvé pour le rôle {role_candidat.mention}.", ephemeral=True)
         return
 
@@ -5834,7 +5946,23 @@ async def eliminer_candidat(interaction: discord.Interaction, role_candidat: dis
         (duplicates if action == "archive_doublon" else archived).append(channel)
         await asyncio.sleep(0.6)
 
+    archived_vocals = []
+    for vocal in vocals:
+        if in_current_cat >= MAX_CHANNELS_PER_CATEGORY:
+            cat_index += 1
+            current_archive_cat = await guild.create_category(f"{NOM_CATEGORIE_ARCHIVE} - {cat_index}")
+            in_current_cat = 0
+            await asyncio.sleep(1)
+        await vocal.edit(name=f"{ARCHIVED_PREFIX}{vocal.name}"[:100], category=current_archive_cat,
+                         overwrites=vocal_overwrites_archived(guild, role_spectateurs, role_orgas),
+                         reason=f"Élimination du candidat {role_candidat.name}")
+        in_current_cat += 1
+        archived_vocals.append(vocal)
+        await asyncio.sleep(0.6)
+
     lines = [f"🏆 **Élimination enregistrée :** {role_candidat.mention}"]
+    if archived_vocals:
+        lines.append(f"🎙️ **{len(archived_vocals)} vocal(aux) archivé(s)** : {', '.join(f'`{c.name}`' for c in archived_vocals)}")
     if archived:
         lines.append(f"📦 **{len(archived)} salon(s) duo/trio archivé(s)** dans **{current_archive_cat.name}**.")
     if duplicates:
