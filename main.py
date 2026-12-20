@@ -613,10 +613,20 @@ def promote_piece(state: dict, owner: str, target: str, piece: str) -> str:
     return piece
 
 
+def base_list(state: dict, owner: str, elim_index: int | None = None) -> dict[str, str]:
+    """Fiche (liste de pièces) de `owner` telle qu'elle était à l'élimination n° elim_index (None = aujourd'hui), échanges de fiches compris
+    (Roi Saumon trouvé : state['list_versions'] mémorise chaque nouvelle fiche et le rang d'élimination à partir duquel elle vaut)."""
+    current = state["lists"].get(owner, {})
+    for v in state.get("list_versions", []):
+        if v["owner"] == owner and (elim_index is None or elim_index >= v["after"]):
+            current = v["list"]
+    return current
+
+
 def piece_of(state: dict, owner: str, target: str, elim_index: int | None = None) -> str | None:
     """Pièce de `target` dans la liste de `owner`, promotion comprise.
     elim_index : rang de l'élimination qu'on rejoue ; la promotion ne vaut que pour les éliminations POSTÉRIEURES au tirage."""
-    piece = state["lists"].get(owner, {}).get(target)
+    piece = base_list(state, owner, elim_index).get(target)
     promo = state.get("promotion")
     if piece is None or not promo or (elim_index is not None and elim_index < promo["after"]):
         return piece
@@ -624,7 +634,7 @@ def piece_of(state: dict, owner: str, target: str, elim_index: int | None = None
 
 
 def effective_list(state: dict, owner: str) -> dict[str, str]:
-    return {t: piece_of(state, owner, t) for t in state["lists"].get(owner, {})}
+    return {t: piece_of(state, owner, t) for t in base_list(state, owner)}
 
 
 def apply_promotion(state: dict, rng: random.Random | None = None) -> dict:
@@ -634,7 +644,7 @@ def apply_promotion(state: dict, rng: random.Random | None = None) -> dict:
     alive = alive_ids(state)
     kings, towers = {}, {}
     for owner in alive:
-        lst = {t: p for t, p in state["lists"].get(owner, {}).items() if t in alive and t != owner}
+        lst = {t: p for t, p in base_list(state, owner).items() if t in alive and t != owner}
         kings[owner] = {}
         for color in ("saumon", "caramel"):
             candidates = sorted(t for t, p in lst.items() if p == f"cavalier_{color}")
@@ -656,6 +666,66 @@ def promotion_summary(state: dict, draw: dict) -> list[str]:
             parts.append(f"{PIECES['roi_' + color]['label']} = {names.get(t, t)}" if t else f"pas de Cavalier {color.capitalize()} restant")
         out.append(f"**{player_label_and_key(state, owner)[0]}** : " + " · ".join(parts) + f" · {draw['towers'].get(owner, 0)} tour(s) → reine(s)")
     return out
+
+
+# ---- Roi Saumon trouvé : l'éliminé A dit le nom de son Roi Saumon B → B est éliminé à sa place, A reprend la fiche de B (et ainsi de suite en chaîne) ----
+
+def validate_chain(state: dict, chain: list[str]) -> str | None:
+    """None si la chaîne [A, B, C…] est valide : chacun doit être en vie, une seule fois, et le suivant doit avoir le précédent comme Roi Saumon (effet réel, Fous compris)."""
+    alive = set(alive_ids(state))
+    names = state["players"]
+    if len(set(chain)) != len(chain):
+        return "Un même joueur apparaît deux fois dans la chaîne."
+    for pid in chain:
+        if pid not in alive:
+            return f"{names.get(pid, pid)} n'est pas un joueur en vie."
+    status = compute_player_status(state)
+    for x, y in zip(chain, chain[1:]):
+        piece = piece_of(state, y, x)
+        effect = preview_effect(status[y], piece) if piece else None
+        if effect != "roi_saumon":
+            return f"{names[y]} n'est pas le Roi Saumon de {names[x]} (son effet pour l'élimination de {names[x]} serait : {PIECES[effect]['label'] if effect else 'aucun'}). Rien n'a été enregistré."
+    return None
+
+
+def apply_substitutions(state: dict, chain: list[str]) -> list[str]:
+    """Une fois l'élimination du dernier maillon enregistrée : chaque maillon reprend la fiche du suivant (A ← B, B ← C…).
+    Les fiches se lisent toutes AVANT l'échange. Une fiche reprise ne contient pas son ancien propriétaire (on ne se cible pas soi-même) ;
+    si le maillon repris reste en jeu, on garde la pièce que le repreneur avait déjà sur lui."""
+    after = len(state["eliminations"])
+    old = {pid: dict(base_list(state, pid)) for pid in chain}
+    promo = state.get("promotion")
+    versions = state.setdefault("list_versions", [])
+    lines = []
+    for i, (x, y) in enumerate(zip(chain, chain[1:])):
+        new = {t: p for t, p in old[y].items() if t != x}
+        if i + 1 < len(chain) - 1 and old[x].get(y):          # y reste en jeu : x garde sa pièce sur lui
+            new[y] = old[x][y]
+        prev_kings = None
+        if promo:
+            kings = promo.setdefault("kings", {})
+            prev_kings = dict(kings.get(x, {}))
+            kings[x] = {c: t for c, t in kings.get(y, {}).items() if t != x}
+        versions.append({"owner": x, "after": after, "list": new, "prev_kings": prev_kings, "from": y})
+        lines.append(f"**{state['players'][x]}** récupère la fiche de **{state['players'][y]}**")
+    state.setdefault("substitutions", []).append({"round": state["round"], "chain": chain, "at": datetime.now(timezone.utc).isoformat()})
+    return lines
+
+
+def undo_substitutions(state: dict) -> bool:
+    """Retire les échanges de fiches faits par une élimination qui vient d'être annulée. True s'il y en avait."""
+    n = len(state["eliminations"])
+    versions = state.get("list_versions", [])
+    stale = [v for v in versions if v["after"] > n]
+    for v in reversed(stale):
+        if v.get("prev_kings") is not None and state.get("promotion"):
+            state["promotion"].setdefault("kings", {})[v["owner"]] = v["prev_kings"]
+    if stale:
+        state["list_versions"] = [v for v in versions if v["after"] <= n]
+        subs = state.get("substitutions", [])
+        if subs:
+            subs.pop()
+    return bool(stale)
 
 
 def compute_player_status(state: dict) -> dict[str, dict]:
@@ -3167,10 +3237,14 @@ async def send_promotion(channel, lines: list[str], round_number: int) -> None:
 
 
 @bot.tree.command(name="lc_eliminer", description="[Staff] Enregistre l'élimination d'un joueur et affiche les effets déclenchés")
-@app_commands.describe(joueur="Joueur éliminé ce tour")
+@app_commands.describe(joueur="Joueur éliminé ce tour",
+                       roi_saumon_trouve="Si l'éliminé a dit le nom de son Roi Saumon : ce joueur est éliminé à sa place",
+                       roi_saumon_suivant="Si ce Roi Saumon a lui aussi trouvé son propre Roi Saumon (chaîne)",
+                       roi_saumon_suivant_2="Maillon suivant de la chaîne (rare)")
 @app_commands.guild_only()
 @staff_only()
-async def lc_eliminer(interaction: discord.Interaction, joueur: discord.Member):
+async def lc_eliminer(interaction: discord.Interaction, joueur: discord.Member, roi_saumon_trouve: Optional[discord.Member] = None,
+                      roi_saumon_suivant: Optional[discord.Member] = None, roi_saumon_suivant_2: Optional[discord.Member] = None):
     await interaction.response.defer(ephemeral=True)
     state = load_lc_state()
     pid = str(joueur.id)
@@ -3184,8 +3258,23 @@ async def lc_eliminer(interaction: discord.Interaction, joueur: discord.Member):
         await interaction.followup.send(f"🚫 Lance cette commande dans un salon réservé aux orgas : {reason}. Rien n'a été enregistré.", ephemeral=True)
         return
 
-    data = register_elimination(state, pid)
+    chain = [pid] + [str(m.id) for m in (roi_saumon_trouve, roi_saumon_suivant, roi_saumon_suivant_2) if m]
+    if (roi_saumon_suivant and not roi_saumon_trouve) or (roi_saumon_suivant_2 and not roi_saumon_suivant):
+        await interaction.followup.send("Les maillons de la chaîne doivent se suivre : roi_saumon_trouve, puis roi_saumon_suivant, puis roi_saumon_suivant_2.", ephemeral=True)
+        return
+    if len(chain) > 1:
+        problem = validate_chain(state, chain)
+        if problem:
+            await interaction.followup.send(f"🚫 {problem}", ephemeral=True)
+            return
+    data = register_elimination(state, chain[-1])
+    swap_lines = apply_substitutions(state, chain) if len(chain) > 1 else []
     save_lc_state(state)
+    if swap_lines:
+        names = state["players"]
+        arrows = " → ".join(names[c] for c in chain)
+        await interaction.channel.send(f"👑 **Roi Saumon trouvé** : {arrows}\n**{names[chain[-1]]}** est éliminé(e) ; " + " · ".join(l.replace("**", "") for l in swap_lines) + ".",
+                                       allowed_mentions=discord.AllowedMentions.none())
     await send_elimination(interaction.channel, data)
     if data.get("promotion"):
         await send_promotion(interaction.channel, data["promotion"], data["round"])
@@ -3208,7 +3297,7 @@ async def lc_promotion(interaction: discord.Interaction):
         return
     alive = alive_ids(state)
     draw = {"kings": {o: k for o, k in promo.get("kings", {}).items() if o in alive},
-            "towers": {o: sum(1 for t, p in state["lists"].get(o, {}).items() if t in alive and t != o and p in PROMO_QUEENS) for o in alive}}
+            "towers": {o: sum(1 for t, p in base_list(state, o).items() if t in alive and t != o and p in PROMO_QUEENS) for o in alive}}
     await send_long(interaction, "🔄 **Twist Promotion** (tirage fait quand il restait " + str(promo.get("alive", PROMOTION_FROM)) + " joueurs ; les pièces dont la cible est éliminée ne comptent plus)\n" + "\n".join(promotion_summary(state, draw)))
 
 
@@ -3243,6 +3332,7 @@ async def lc_annuler_derniere_elimination(interaction: discord.Interaction):
         return
 
     last = state["eliminations"].pop()
+    undo_substitutions(state)
     promo = state.get("promotion")
     promo_undone = bool(promo and len(state["eliminations"]) < promo["after"])
     if promo_undone:
