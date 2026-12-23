@@ -6203,6 +6203,9 @@ async def eliminer_candidat(interaction: discord.Interaction, role_candidat: dis
 
 # ---------- Redonner l'accès aux archives (finale) ----------
 
+ARCHIVE_SCAN_LIMIT = int(os.getenv("ARCHIVE_SCAN_LIMIT", "50"))   # nombre de derniers messages lus par salon archivé
+
+
 def archived_channels(guild: discord.Guild) -> list:
     """Salons archivés (texte et vocaux) : ceux des catégories d'archives, ou dont le nom commence par le préfixe d'archive."""
     clean = nettoyer_texte(NOM_CATEGORIE_ARCHIVE)
@@ -6251,7 +6254,7 @@ async def donner_acces_archives(interaction: discord.Interaction, role: discord.
         nonlocal done
         try:
             async with sem:
-                spoke = await member_spoke_in(channel, membre.id, None)
+                spoke = await member_spoke_in(channel, membre.id, ARCHIVE_SCAN_LIMIT)
         except (discord.Forbidden, discord.HTTPException) as e:
             print(f"[archives] lecture impossible {channel.name} : {e}")
             skipped.append(channel)
@@ -6281,7 +6284,7 @@ async def donner_acces_archives(interaction: discord.Interaction, role: discord.
             print(f"[archives] {channel.name} : {e}")
             skipped.append(channel)
     lines = [f"✅ Accès aux archives rendu à {role.mention} ({membre.display_name}) — {'lecture et écriture' if ecriture else 'lecture seule'}.",
-             f"📂 {len(given)} salon(s) ajouté(s), {len(already)} déjà accessible(s), {len(channels)} archive(s) analysée(s)."]
+             f"📂 {len(given)} salon(s) ajouté(s) ({ARCHIVE_SCAN_LIMIT} derniers messages lus par salon), {len(already)} déjà accessible(s), {len(channels)} archive(s) analysée(s)."]
     if given:
         lines.append("Salons : " + ", ".join(c.mention for c in given[:40]) + (f" … (+{len(given) - 40})" if len(given) > 40 else ""))
     if skipped:
