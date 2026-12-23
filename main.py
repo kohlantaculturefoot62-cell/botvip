@@ -6244,19 +6244,39 @@ async def donner_acces_archives(interaction: discord.Interaction, role: discord.
         await interaction.followup.send("Aucun salon archivé trouvé.", ephemeral=True)
         return
     given, already, skipped = [], [], []
-    for channel in channels:
+    sem = asyncio.Semaphore(8)            # plusieurs salons lus en même temps : bien plus rapide que l'un après l'autre
+    done = 0
+
+    async def scan(channel):
+        nonlocal done
         try:
-            if await member_spoke_in(channel, membre.id, None):
-                current = channel.overwrites_for(role)
-                if current.view_channel is True and current.read_message_history is True and (not ecriture or current.send_messages is True):
-                    already.append(channel)
-                    continue
-                perms = {"view_channel": True, "read_message_history": True, "send_messages": bool(ecriture), "add_reactions": bool(ecriture)}
-                if isinstance(channel, discord.VoiceChannel):
-                    perms.update({"connect": False, "speak": False})
-                await channel.set_permissions(role, reason=f"Finale : accès rendu à {membre} aux conversations où il a parlé", **perms)
-                given.append(channel)
-                await asyncio.sleep(0.5)
+            async with sem:
+                spoke = await member_spoke_in(channel, membre.id, None)
+        except (discord.Forbidden, discord.HTTPException) as e:
+            print(f"[archives] lecture impossible {channel.name} : {e}")
+            skipped.append(channel)
+            spoke = False
+        done += 1
+        if done % 25 == 0:
+            try:
+                await interaction.edit_original_response(content=f"⏳ {done}/{len(channels)} salons archivés analysés…")
+            except discord.HTTPException:
+                pass
+        return channel if spoke else None
+
+    spoken = [c for c in await asyncio.gather(*(scan(c) for c in channels)) if c is not None]
+    for channel in spoken:
+        try:
+            current = channel.overwrites_for(role)
+            if current.view_channel is True and current.read_message_history is True and (not ecriture or current.send_messages is True):
+                already.append(channel)
+                continue
+            perms = {"view_channel": True, "read_message_history": True, "send_messages": bool(ecriture), "add_reactions": bool(ecriture)}
+            if isinstance(channel, discord.VoiceChannel):
+                perms.update({"connect": False, "speak": False})
+            await channel.set_permissions(role, reason=f"Finale : accès rendu à {membre} aux conversations où il a parlé", **perms)
+            given.append(channel)
+            await asyncio.sleep(0.3)
         except (discord.Forbidden, discord.HTTPException) as e:
             print(f"[archives] {channel.name} : {e}")
             skipped.append(channel)
