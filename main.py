@@ -2234,6 +2234,9 @@ async def run_with_retry(label: str, coro_factory, attempts: int = 2, delay: int
     return False
 
 
+AUTO_PUBLICATIONS = os.getenv("AUTO_PUBLICATIONS", "false").strip().lower() in ("1", "true", "oui", "yes")
+
+
 @tasks.loop(time=DAILY_PUBLISH_TIME)
 async def daily_publication_loop():
     guild = bot.get_guild(GUILD_ID)
@@ -2895,12 +2898,16 @@ async def on_ready():
         alliance_loop.start()
 
     # Résumé de mi-journée à 18h, histoires à 23h30, résumé de la soirée (18h-minuit) à 23h59 (heure de Paris).
-    if not daily_publication_loop.is_running():
-        daily_publication_loop.start()
-    if not midday_journal_loop.is_running():
-        midday_journal_loop.start()
-    if not evening_journal_loop.is_running():
-        evening_journal_loop.start()
+    # Fin de saison : les publications automatiques par IA sont coupées (AUTO_PUBLICATIONS=true pour les réactiver).
+    if AUTO_PUBLICATIONS:
+        if not daily_publication_loop.is_running():
+            daily_publication_loop.start()
+        if not midday_journal_loop.is_running():
+            midday_journal_loop.start()
+        if not evening_journal_loop.is_running():
+            evening_journal_loop.start()
+    else:
+        print("Publications automatiques (résumés, histoires) désactivées.")
 
 
 @bot.tree.context_menu(name="Résumer le vocal")
@@ -6192,6 +6199,74 @@ async def eliminer_candidat(interaction: discord.Interaction, role_candidat: dis
 
     schedule_alliance_refresh(interaction.guild, delay=30)   # la carte des alliances est mise à jour (sans l'éliminé)
     await interaction.followup.send("\n".join(lines)[:2000], ephemeral=True)
+
+
+# ---------- Redonner l'accès aux archives (finale) ----------
+
+def archived_channels(guild: discord.Guild) -> list:
+    """Salons archivés (texte et vocaux) : ceux des catégories d'archives, ou dont le nom commence par le préfixe d'archive."""
+    clean = nettoyer_texte(NOM_CATEGORIE_ARCHIVE)
+    out = []
+    for channel in guild.channels:
+        if not isinstance(channel, (discord.TextChannel, discord.VoiceChannel)):
+            continue
+        cat = getattr(channel, "category", None)
+        if channel.name.startswith(ARCHIVED_PREFIX) or (cat is not None and clean in nettoyer_texte(cat.name)):
+            out.append(channel)
+    return out
+
+
+async def member_spoke_in(channel, member_id: int, limit: int | None) -> bool:
+    """True dès qu'un message du membre est trouvé dans le salon (on s'arrête au premier)."""
+    async for msg in channel.history(limit=limit):
+        if msg.author.id == member_id:
+            return True
+    return False
+
+
+@bot.tree.command(name="donner_acces_archives", description="[Staff] Redonne à un rôle l'accès (lecture) aux salons archivés où son porteur a parlé")
+@app_commands.describe(role="Rôle du finaliste (celui à remettre sur les salons)", membre="Le finaliste, si le rôle a plusieurs porteurs",
+                       ecriture="Autoriser aussi l'écriture (défaut : lecture seule)")
+@app_commands.guild_only()
+@est_orga_ou_admin()
+async def donner_acces_archives(interaction: discord.Interaction, role: discord.Role, membre: Optional[discord.Member] = None, ecriture: bool = False):
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    guild = interaction.guild
+    if membre is None:
+        holders = [m for m in role.members if not m.bot]
+        if len(holders) != 1:
+            await interaction.followup.send(f"Le rôle {role.mention} a {len(holders)} porteur(s) : précise le finaliste avec l'option `membre`.", ephemeral=True,
+                                            allowed_mentions=discord.AllowedMentions.none())
+            return
+        membre = holders[0]
+    channels = archived_channels(guild)
+    if not channels:
+        await interaction.followup.send("Aucun salon archivé trouvé.", ephemeral=True)
+        return
+    given, already, skipped = [], [], []
+    for channel in channels:
+        try:
+            if await member_spoke_in(channel, membre.id, None):
+                current = channel.overwrites_for(role)
+                if current.view_channel is True and current.read_message_history is True and (not ecriture or current.send_messages is True):
+                    already.append(channel)
+                    continue
+                perms = {"view_channel": True, "read_message_history": True, "send_messages": bool(ecriture), "add_reactions": bool(ecriture)}
+                if isinstance(channel, discord.VoiceChannel):
+                    perms.update({"connect": False, "speak": False})
+                await channel.set_permissions(role, reason=f"Finale : accès rendu à {membre} aux conversations où il a parlé", **perms)
+                given.append(channel)
+                await asyncio.sleep(0.5)
+        except (discord.Forbidden, discord.HTTPException) as e:
+            print(f"[archives] {channel.name} : {e}")
+            skipped.append(channel)
+    lines = [f"✅ Accès aux archives rendu à {role.mention} ({membre.display_name}) — {'lecture et écriture' if ecriture else 'lecture seule'}.",
+             f"📂 {len(given)} salon(s) ajouté(s), {len(already)} déjà accessible(s), {len(channels)} archive(s) analysée(s)."]
+    if given:
+        lines.append("Salons : " + ", ".join(c.mention for c in given[:40]) + (f" … (+{len(given) - 40})" if len(given) > 40 else ""))
+    if skipped:
+        lines.append(f"⚠️ {len(skipped)} salon(s) illisible(s) ou non modifiable(s) (permissions du bot) : " + ", ".join(f"`{c.name}`" for c in skipped[:15]))
+    await interaction.followup.send("\n".join(lines)[:2000], ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
 # ==============================================================================
